@@ -16,7 +16,8 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use crate::desktop::AudioStream;
 use crate::library::content_type;
-use crate::model::Track;
+use crate::logging;
+use crate::model::{Speaker, Track};
 
 #[derive(Clone)]
 pub struct MediaServer {
@@ -111,8 +112,10 @@ impl MediaServer {
         Arc::clone(&self.stream)
     }
 
-    pub fn stream_url(&self) -> String {
-        format!("http://{}:{}/stream.wav", self.ip, self.stream_port)
+    /// Stream URL using the local address that routes to this speaker.
+    pub fn stream_url_for(&self, speaker: &Speaker) -> String {
+        let ip = local_ipv4_for(&speaker.av_control);
+        format!("http://{ip}:{}/stream.wav", self.stream_port)
     }
 }
 
@@ -228,7 +231,12 @@ fn serve_stream(connection: TcpStream, audio: &Arc<AudioStream>) {
     let _ = connection.set_nodelay(true);
     let _ = connection.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = connection.set_write_timeout(Some(Duration::from_secs(15)));
+    let peer = connection
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "?".into());
     let Ok(read_side) = connection.try_clone() else {
+        logging::push(format!("Stream: could not read request from {peer}"));
         return;
     };
     let mut reader = BufReader::new(read_side);
@@ -237,12 +245,16 @@ fn serve_stream(connection: TcpStream, audio: &Arc<AudioStream>) {
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
         return;
     }
+    let request_line = request_line.trim();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
     let path = raw_path.split('?').next().unwrap_or("");
 
     let mut has_range = false;
+    let mut range = String::new();
+    let mut user_agent = String::new();
     let mut total_headers = 0usize;
     loop {
         let mut line = String::new();
@@ -251,32 +263,59 @@ fn serve_stream(connection: TcpStream, audio: &Arc<AudioStream>) {
             Ok(n) => {
                 total_headers += n;
                 if total_headers > 16 * 1024 {
+                    logging::push(format!("Stream: oversized headers from {peer}"));
                     return;
                 }
                 if line == "\r\n" || line == "\n" {
                     break;
                 }
-                if let Some((name, _)) = line.split_once(':') {
-                    if name.trim().eq_ignore_ascii_case("range") {
+                if let Some((name, value)) = line.split_once(':') {
+                    let name = name.trim();
+                    let value = value.trim();
+                    if name.eq_ignore_ascii_case("range") {
                         has_range = true;
+                        range = value.to_string();
+                    } else if name.eq_ignore_ascii_case("user-agent") {
+                        user_agent = value.to_string();
                     }
                 }
             }
             Err(_) => return,
         }
     }
+    logging::push(format!(
+        "Stream request from {peer}: {method} {raw_path} {version}{}{}{}",
+        if range.is_empty() {
+            String::new()
+        } else {
+            format!(" [Range: {range}]")
+        },
+        if user_agent.is_empty() {
+            String::new()
+        } else {
+            format!(" [UA: {user_agent}]")
+        },
+        if audio.is_active() { "" } else { " (stream inactive)" },
+    ));
 
     let head = method.eq_ignore_ascii_case("HEAD");
     if !method.eq_ignore_ascii_case("GET") && !head {
-        let _ = write_response(&connection, "HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+        let _ = write_response(
+            &connection,
+            "HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+        );
         return;
     }
     if path != "/stream.wav" || !audio.is_active() {
-        let _ = write_response(&connection, "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n");
+        let _ = write_response(
+            &connection,
+            "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n",
+        );
         return;
     }
     if has_range {
         // Sonos probes WAV streams with Range headers as if they were seekable files.
+        logging::push(format!("Stream {peer}: rejected Range probe with 416"));
         let _ = write_response(
             &connection,
             "HTTP/1.0 416 Range Not Satisfiable\r\nConnection: close\r\nAccept-Ranges: none\r\nContent-Range: bytes */*\r\n\r\n",
@@ -285,7 +324,10 @@ fn serve_stream(connection: TcpStream, audio: &Arc<AudioStream>) {
     }
 
     let Some(mut source) = audio.subscribe() else {
-        let _ = write_response(&connection, "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n");
+        let _ = write_response(
+            &connection,
+            "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n",
+        );
         return;
     };
     let headers = "HTTP/1.0 200 OK\r\n\
@@ -295,23 +337,36 @@ Cache-Control: no-cache, no-store\r\n\
 Accept-Ranges: none\r\n\
 transferMode.dlna.org: Streaming\r\n\
 contentFeatures.dlna.org: DLNA.ORG_PN=WAV;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n\r\n";
-    if write_response(&connection, headers).is_err() || head {
+    if write_response(&connection, headers).is_err() {
+        logging::push(format!("Stream {peer}: failed to send headers"));
         return;
     }
-
+    if head {
+        logging::push(format!("Stream {peer}: sent HEAD audio/wav"));
+        return;
+    }
+    logging::push(format!("Stream {peer}: connected, sending audio/wav"));
     let mut writer = &connection;
     let mut buf = [0u8; 8192];
+    let mut sent = 0u64;
+    let mut write_failed = false;
     loop {
         match source.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if writer.write_all(&buf[..n]).is_err() {
+                    write_failed = true;
                     break;
                 }
+                sent += n as u64;
             }
             Err(_) => break,
         }
     }
+    logging::push(format!(
+        "Stream {peer}: ended after {sent} bytes{}",
+        if write_failed { " (write failed)" } else { "" }
+    ));
 }
 
 fn write_response(connection: &TcpStream, text: &str) -> std::io::Result<()> {
@@ -345,6 +400,31 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
         return None;
     }
     Some((start, end - start + 1))
+}
+
+/// Best local IPv4 address for reaching a speaker described by its control URL.
+fn local_ipv4_for(control_url: &str) -> IpAddr {
+    if let Some(host) = control_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|host_port| host_port.split(':').next())
+    {
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            // UDP connect picks the source address without sending a packet.
+            if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                if sock.connect(SocketAddr::from((ip, 1400))).is_ok() {
+                    if let Ok(SocketAddr::V4(addr)) = sock.local_addr() {
+                        let local = *addr.ip();
+                        if !local.is_loopback() && !local.is_unspecified() {
+                            return IpAddr::V4(local);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    local_ipv4()
 }
 
 /// Best LAN IPv4 address to hand to speakers.

@@ -9,6 +9,7 @@
 mod app;
 mod desktop;
 mod library;
+mod logging;
 mod model;
 mod server;
 mod sonos;
@@ -22,6 +23,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("now", |s| s.load_demo("now")),
     ("paused", |s| s.load_demo("paused")),
     ("desktop", |s| s.load_demo("desktop")),
+    ("logs", |s| s.load_demo("logs")),
     ("library", |s| s.load_demo("library")),
     ("queue", |s| s.load_demo("queue")),
     ("empty", |s| s.load_demo("empty")),

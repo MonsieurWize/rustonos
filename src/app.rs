@@ -9,6 +9,7 @@ use rune::{AppHandle, FileDialogOptions, Latest, TextEdit, Tx, Waker};
 
 use crate::desktop;
 use crate::library;
+use crate::logging;
 use crate::model::{Playback, Speaker, Tab, Track, hash_str};
 use crate::server::MediaServer;
 use crate::sonos;
@@ -57,6 +58,8 @@ pub struct State {
 
     // View.
     pub tab: Tab,
+    pub logs: Vec<String>,
+    log_version: u64,
     pub frame: f64,
     pub toast: Option<(String, f64)>,
     pub drop_hover: bool,
@@ -98,6 +101,8 @@ impl State {
             desktop_capture: None,
             pending: 0,
             tab: Tab::NowPlaying,
+            logs: logging::snapshot(),
+            log_version: logging::version(),
             frame: 0.0,
             toast: None,
             drop_hover: false,
@@ -169,6 +174,10 @@ pub fn setup(s: &mut State, waker: Waker) {
     if s.demo {
         return;
     }
+    logging::push("Rustonos started");
+    if let Some(path) = logging::file_path() {
+        logging::push(format!("Log file: {}", path.display()));
+    }
     s.start_scan();
     s.start_library_scan();
 }
@@ -181,11 +190,21 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = false;
 
+    let log_version = logging::version();
+    if log_version != s.log_version {
+        s.log_version = log_version;
+        s.logs = logging::snapshot();
+        changed = true;
+    }
+
     if s.desktop_enabled && !s.server.as_ref().is_some_and(|srv| srv.stream().is_active()) {
         let err = s.server.as_ref().and_then(|srv| srv.stream().error());
         stop_desktop_capture(s);
         match err {
-            Some(err) => s.toast(format!("PC audio: {}", short_error(&err))),
+            Some(err) => {
+                logging::push(format!("PC audio capture failed: {err}"));
+                s.toast(format!("PC audio: {}", short_error(&err)));
+            }
             None => s.toast("PC audio capture stopped."),
         }
         s.reset_playback_view();
@@ -195,12 +214,16 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
     if let Some(found) = s.scan.take() {
         let previous = s.active_speaker().map(|sp| sp.id.clone());
+        logging::push(format!("Discovered {} Sonos speaker(s)", found.len()));
         s.speakers = found;
         s.scanning = false;
         s.active = previous
             .as_ref()
             .and_then(|id| s.speakers.iter().position(|sp| &sp.id == id))
             .or_else(|| (!s.speakers.is_empty()).then_some(0));
+        if let Some(speaker) = s.active_speaker() {
+            logging::push(format!("Selected speaker: {} ({})", speaker.room, speaker.model));
+        }
         // A different speaker is selected: its playback is not our local queue.
         if s.active_speaker().map(|sp| sp.id.clone()) != previous {
             stop_desktop_capture(s);
@@ -214,6 +237,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 
     if let Some(tracks) = s.library_scan.take() {
+        logging::push(format!("Library scan: {} track(s)", tracks.len()));
         if let Some(server) = &s.server {
             server.register(&tracks);
         }
@@ -231,7 +255,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if current && s.pending == 0 {
             match result {
                 Ok(playback) => {
-                    if !s.dragging_volume {
+                    if !s.dragging_volume && playback.volume >= 0.0 {
                         s.volume = playback.volume;
                     }
                     // Queue playback reports a 1-based track number into our queue.
@@ -250,6 +274,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 Err(err) => {
+                    logging::push(format!("Speaker status failed: {}", short_error(&err)));
                     if s.toast.is_none() {
                         s.toast(format!("Speaker: {}", short_error(&err)));
                     }
@@ -280,13 +305,21 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    if s.tab == Tab::Logs {
+        tx.wake_after(Duration::from_millis(300));
+    }
+
     changed
 }
 
 fn stop_desktop_capture(s: &mut State) {
+    let was_on = s.desktop_enabled || s.desktop_capture.is_some();
     s.desktop_enabled = false;
     if let Some(capture) = s.desktop_capture.take() {
         capture.stop();
+    }
+    if was_on {
+        logging::push("PC audio capture stopped");
     }
 }
 
@@ -319,6 +352,9 @@ pub fn short_error(err: &str) -> String {
 pub fn select_speaker(s: &mut State, index: usize, tx: &mut Tx) {
     if index >= s.speakers.len() || s.active == Some(index) {
         return;
+    }
+    if let Some(speaker) = s.speakers.get(index) {
+        logging::push(format!("Select speaker: {} ({})", speaker.room, speaker.model));
     }
     let was_desktop = s.desktop_enabled;
     let previous = was_desktop.then(|| s.active_speaker().cloned()).flatten();
@@ -393,6 +429,12 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
         return;
     };
     let track = queue[index].clone();
+    logging::push(format!(
+        "Play queue on {}: {} ({} track(s))",
+        s.active_speaker().map(|sp| sp.room.as_str()).unwrap_or("?"),
+        track.title,
+        queue.len()
+    ));
 
     // Optimistic UI; the next status poll confirms it.
     s.queue = queue.clone();
@@ -537,6 +579,15 @@ pub fn clear_queue(s: &mut State) {
     });
 }
 
+/// Clears the in-app Logs page.
+pub fn clear_logs(s: &mut State, tx: &mut Tx) {
+    logging::clear();
+    logging::push("Logs cleared");
+    s.logs = logging::snapshot();
+    s.log_version = logging::version();
+    tx.request_poll();
+}
+
 // ---------------------------------------------------------------------------
 // PC audio (Windows system loopback streamed to the speaker)
 // ---------------------------------------------------------------------------
@@ -563,6 +614,7 @@ fn start_desktop_audio(s: &mut State) {
         s.toast("Local media server is not running. Restart Rustonos.");
         return;
     };
+    logging::push(format!("PC audio: starting on {} ({})", speaker.room, speaker.model));
     match desktop::Capture::start(server.stream()) {
         Ok(capture) => {
             s.desktop_capture = Some(capture);
@@ -581,9 +633,12 @@ fn start_desktop_audio(s: &mut State) {
                 volume: s.volume,
                 track_no: 0,
             };
-            send_desktop_stream(s, speaker, server.stream_url());
+            let url = server.stream_url_for(&speaker);
+            logging::push(format!("PC audio stream URL: {url}"));
+            send_desktop_stream(s, speaker, url);
         }
         Err(err) => {
+            logging::push(format!("PC audio start failed: {err}"));
             s.desktop_enabled = false;
             s.toast(format!("PC audio: {}", short_error(&err)));
         }
@@ -611,6 +666,7 @@ fn send_desktop_stream(s: &mut State, speaker: Speaker, url: String) {
         handle.update(move |s: &mut State, tx: &mut Tx| {
             s.pending = s.pending.saturating_sub(1);
             if let Err(err) = result {
+                logging::push(format!("PC audio play_stream failed: {err}"));
                 if s.desktop_enabled {
                     stop_desktop_capture(s);
                     s.playback = Playback {
@@ -619,6 +675,8 @@ fn send_desktop_stream(s: &mut State, speaker: Speaker, url: String) {
                     };
                     s.toast(format!("PC audio: {}", short_error(&err)));
                 }
+            } else {
+                logging::push("PC audio: speaker accepted stream URI and Play");
             }
             s.last_request = -10.0;
             tx.request_poll();
@@ -626,6 +684,7 @@ fn send_desktop_stream(s: &mut State, speaker: Speaker, url: String) {
     });
     if let Err(err) = spawned {
         s.pending = s.pending.saturating_sub(1);
+        logging::push(format!("PC audio task failed: {err}"));
         stop_desktop_capture(s);
         s.toast(format!("Could not start PC audio: {err}"));
     }
@@ -789,10 +848,12 @@ pub fn status_line(s: &State) -> String {
         };
     };
     if s.desktop_enabled {
-        if s.playback.state == "PAUSED_PLAYBACK" {
-            format!("PC audio paused on {}", speaker.model)
-        } else {
-            format!("Streaming PC audio to {}", speaker.model)
+        match s.playback.state.as_str() {
+            "PLAYING" => format!("Streaming PC audio to {}", speaker.model),
+            "PAUSED_PLAYBACK" => format!("PC audio paused on {}", speaker.model),
+            "TRANSITIONING" => format!("Waiting for {} to play PC audio", speaker.model),
+            other if !other.is_empty() => format!("PC audio on {}: {other}", speaker.model),
+            _ => format!("PC audio on {}", speaker.model),
         }
     } else if s.playback.is_playing() {
         format!("Playing on {}", speaker.model)
@@ -914,6 +975,21 @@ impl State {
                     track_no: 0,
                 };
             }
+            "logs" => {
+                self.tab = Tab::Logs;
+                self.logs = vec![
+                    "12:00:00 UTC Rustonos started".into(),
+                    "12:00:01 UTC Discovered 1 Sonos speaker(s)".into(),
+                    "12:00:01 UTC Selected speaker: Living Room (Sonos One)".into(),
+                    "12:00:02 UTC Library scan: 9 track(s)".into(),
+                    "12:00:06 UTC PC audio: starting on Living Room (Sonos One)".into(),
+                    "12:00:06 UTC WASAPI loopback capture started: 48000 Hz, 2 ch, 32-bit, float=true".into(),
+                    "12:00:06 UTC PC audio stream URL: http://192.168.50.10:49152/stream.wav".into(),
+                    "12:00:06 UTC PC audio: speaker accepted stream URI and Play".into(),
+                    "12:00:07 UTC Stream connection from 192.168.50.42: GET /stream.wav (HTTP/1.1)".into(),
+                    "12:00:07 UTC Stream: sent audio/wav to 192.168.50.42".into(),
+                ];
+            }
             "paused" => {
                 self.tab = Tab::NowPlaying;
                 self.playback.state = "PAUSED_PLAYBACK".into();
@@ -984,6 +1060,11 @@ pub fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('3') {
         s.tab = Tab::Queue;
+        tx.instant();
+        return true;
+    }
+    if ev.is_command('4') {
+        s.tab = Tab::Logs;
         tx.instant();
         return true;
     }

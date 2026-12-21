@@ -76,6 +76,7 @@ pub enum Tab {
     NowPlaying,
     Library,
     Queue,
+    Logs,
 }
 
 /// `H:MM:SS` or `M:SS`.

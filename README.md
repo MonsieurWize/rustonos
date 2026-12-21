@@ -21,6 +21,8 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
 - **Fits the desktop**: frameless window with integrated minimize, maximize and close controls
   (plus dragging, Aero Snap and Windows 11 Snap Layouts), dark and light themes that follow
   Windows, keyboard navigation, focus states, empty states, and a full-window drop target.
+- **Built-in logs**: a **Logs** tab shows recent discovery, playback, PC audio capture and stream
+  activity, also written to `%LOCALAPPDATA%\Rustonos\rustonos.log` for diagnostics.
 
 ## Build and run on Windows
 
@@ -66,7 +68,7 @@ Shortcuts:
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Now playing / Library / Queue |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` / `Ctrl+4` | Now playing / Library / Queue / Logs |
 | `Space` | Play or pause (when a text field is not focused) |
 | `Left` / `Right` on the seek bar | Seek back / forward 5 seconds |
 | `Left` / `Right` on the volume slider | Volume down / up 5% |
@@ -123,8 +125,9 @@ cargo run -- --snap now.png --scene now --size 1180x760
 cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 ```
 
-Scenes: `now`, `paused`, `desktop`, `library`, `queue`, `empty`, `library-empty`, `search-empty`,
-`no-speakers`, `toast`, `importing`, `drop`. They use fixture data and do not touch the network.
+Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `queue`, `empty`, `library-empty`,
+`search-empty`, `no-speakers`, `toast`, `importing`, `drop`. They use fixture data and do not touch
+the network.
 
 Source layout:
 
@@ -135,6 +138,7 @@ Source layout:
 | `src/library.rs` | Folder walking and tag reading with `lofty` |
 | `src/server.rs` | Embedded HTTP media server with Range/DLNA and live-stream support |
 | `src/desktop.rs` | Windows WASAPI loopback capture, live WAV buffer and stream reader |
+| `src/logging.rs` | In-app log ring buffer and persistent log file |
 | `src/sonos.rs` | SSDP discovery, description parsing, SOAP calls, DIDL |
 | `src/app.rs` | State, background jobs, commands, 1 Hz polling |
 | `src/ui.rs` | Theme, icons and every screen |

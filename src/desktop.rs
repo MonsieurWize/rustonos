@@ -508,8 +508,9 @@ mod windows_capture {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
+    use crate::logging;
     use wasapi::{
-        AudioCaptureClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode,
+        AudioCaptureClient, DeviceEnumerator, Direction, Handle, Role, SampleType, StreamMode,
         WasapiError, initialize_mta,
     };
 
@@ -521,6 +522,7 @@ mod windows_capture {
     ) {
         let result = capture(&stream, generation, &stop, &ready);
         if let Err(err) = result {
+            logging::push(format!("PC audio capture error: {err}"));
             // If the start handshake is still waiting it gets the real reason; otherwise
             // the capture failed later and the stream records it for the UI.
             match ready.send(Err(err.clone())) {
@@ -542,7 +544,8 @@ mod windows_capture {
         let enumerator =
             DeviceEnumerator::new().map_err(|e| format!("Windows audio is unavailable: {e}"))?;
         let device = enumerator
-            .get_default_device(Direction::Render)
+            .get_default_device_for_role(Direction::Render, Role::Multimedia)
+            .or_else(|_| enumerator.get_default_device(Direction::Render))
             .map_err(|e| format!("No default playback device: {e}"))?;
         let mut client = device
             .get_iaudioclient()
@@ -551,12 +554,15 @@ mod windows_capture {
         let format = client
             .get_mixformat()
             .map_err(|e| format!("Could not read the playback format: {e}"))?;
+        logging::push(format!(
+            "WASAPI endpoint mix format: {format}"
+        ));
         let (default_period, _) = client
             .get_device_period()
             .map_err(|e| format!("Could not read the audio period: {e}"))?;
         let mode = StreamMode::EventsShared {
             autoconvert: false,
-            buffer_duration_hns: default_period,
+            buffer_duration_hns: default_period.max(2_000_000),
         };
         client
             .initialize_client(&format, Direction::Capture, mode, None)
@@ -574,6 +580,13 @@ mod windows_capture {
             format.get_samplespersec(),
             format.get_blockalign() as u16,
         )?;
+        logging::push(format!(
+            "WASAPI loopback ready: {kind:?}, {} bit, {} ch, {} Hz, block align {}",
+            format.get_bitspersample(),
+            format.get_nchannels(),
+            format.get_samplespersec(),
+            format.get_blockalign()
+        ));
 
         let event = client
             .set_get_eventhandle()
@@ -591,6 +604,7 @@ mod windows_capture {
         client
             .start_stream()
             .map_err(|e| format!("Could not start loopback capture: {e}"))?;
+        logging::push("WASAPI loopback capture started");
         ready
             .send(Ok(()))
             .map_err(|_| "PC audio capture was cancelled.".to_string())?;
@@ -619,6 +633,9 @@ mod windows_capture {
         buffer: &mut Vec<u8>,
         block_align: usize,
     ) -> Result<(), String> {
+        let mut got_packet = false;
+        let mut got_audio = false;
+        let mut total_bytes = 0u64;
         while !stop.load(Ordering::Relaxed) {
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -639,9 +656,23 @@ mod windows_capture {
                     .read_from_device(&mut buffer[..needed])
                     .map_err(|e| format!("Loopback capture failed: {e}"))?;
                 if read_frames > 0 {
+                    if !got_packet {
+                        got_packet = true;
+                        logging::push(format!(
+                            "WASAPI loopback delivered first packet ({read_frames} frames)"
+                        ));
+                    }
                     let bytes = read_frames as usize * block_align;
                     let pcm = converter.convert(&buffer[..bytes]);
+                    if !got_audio && pcm.iter().any(|&b| b != 0) {
+                        got_audio = true;
+                        logging::push("WASAPI loopback: first audible samples captured");
+                    }
+                    total_bytes += pcm.len() as u64;
                     if !pcm.is_empty() && !stream.push(generation, &pcm) {
+                        logging::push(format!(
+                            "PC audio capture: stream ended after {total_bytes} bytes"
+                        ));
                         return Ok(());
                     }
                 }
@@ -652,6 +683,9 @@ mod windows_capture {
                 Err(e) => return Err(format!("Loopback capture stopped: {e}")),
             }
         }
+        logging::push(format!(
+            "PC audio capture stopped after {total_bytes} bytes"
+        ));
         Ok(())
     }
 }

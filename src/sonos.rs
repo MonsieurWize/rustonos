@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::library::content_type;
+use crate::logging;
 use crate::model::{Playback, Speaker, Track};
 
 const AV: &str = "urn:schemas-upnp-org:service:AVTransport:1";
@@ -18,6 +19,18 @@ fn agent() -> ureq::Agent {
         .get_or_init(|| {
             ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(4))
+                .build()
+        })
+        .clone()
+}
+
+/// Sonos may not answer `Play` for a live stream until it has opened and buffered it.
+fn slow_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(20))
                 .build()
         })
         .clone()
@@ -166,6 +179,17 @@ fn resolve_url(base: &str, control: &str) -> Option<String> {
 }
 
 fn soap(
+    speaker: &Speaker,
+    control: &str,
+    service: &str,
+    action: &str,
+    args: &str,
+) -> Result<String, String> {
+    soap_with(&agent(), speaker, control, service, action, args)
+}
+
+fn soap_with(
+    agent: &ureq::Agent,
     _speaker: &Speaker,
     control: &str,
     service: &str,
@@ -178,7 +202,7 @@ fn soap(
          <s:Body><u:{action} xmlns:u=\"{service}\">{args}</u:{action}></s:Body></s:Envelope>"
     );
     let soap_action = format!("\"{service}#{action}\"");
-    let response = agent()
+    let response = agent
         .post(control)
         .set("Content-Type", "text/xml; charset=\"utf-8\"")
         .set("SOAPACTION", &soap_action)
@@ -212,6 +236,10 @@ fn av(speaker: &Speaker, action: &str, args: &str) -> Result<String, String> {
     soap(speaker, &speaker.av_control, AV, action, args)
 }
 
+fn av_with(agent: &ureq::Agent, speaker: &Speaker, action: &str, args: &str) -> Result<String, String> {
+    soap_with(agent, speaker, &speaker.av_control, AV, action, args)
+}
+
 fn rc(speaker: &Speaker, action: &str, args: &str) -> Result<String, String> {
     soap(speaker, &speaker.rc_control, RC, action, args)
 }
@@ -230,15 +258,19 @@ pub fn status(speaker: &Speaker) -> Result<Playback, String> {
     let metadata = text_of(&position, "TrackMetaData").unwrap_or_default();
     let (title, artist, album) = parse_didl(&metadata);
 
-    let volume = rc(
+    // Some players briefly refuse GetVolume with HTTP 500 while they are buffering a
+    // stream; keep reporting transport state and let the UI keep its last volume.
+    let volume = match rc(
         speaker,
         "GetVolume",
         "<InstanceID>0</InstanceID><Channel>Master</Channel>",
-    )?;
-    let volume = text_of(&volume, "CurrentVolume")
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(0.0)
-        / 100.0;
+    ) {
+        Ok(response) => text_of(&response, "CurrentVolume")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            / 100.0,
+        Err(_) => -1.0,
+    };
 
     Ok(Playback {
         state,
@@ -337,17 +369,62 @@ pub fn play(speaker: &Speaker) -> Result<(), String> {
 
 /// Points the speaker at Rustonos's live PC-audio stream and starts it.
 pub fn play_stream(speaker: &Speaker, url: &str) -> Result<(), String> {
-    let metadata = didl_stream(url);
-    av(
+    let agent = slow_agent();
+    logging::push(format!(
+        "Sonos {}: SetAVTransportURI {}",
+        speaker.room, url
+    ));
+    // Empty metadata is what Sonos reliably plays a WAV stream from a plain HTTP URI with.
+    if let Err(err) = av_with(
+        &agent,
         speaker,
         "SetAVTransportURI",
         &format!(
-            "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
-            escape_xml(url),
-            escape_xml(&metadata)
+            "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+            escape_xml(url)
         ),
-    )?;
-    play(speaker)
+    ) {
+        logging::push(format!(
+            "Sonos {}: SetAVTransportURI failed: {err}",
+            speaker.room
+        ));
+        return Err(err);
+    }
+    logging::push(format!(
+        "Sonos {}: SetAVTransportURI accepted, sending Play",
+        speaker.room
+    ));
+    match av_with(
+        &agent,
+        speaker,
+        "Play",
+        "<InstanceID>0</InstanceID><Speed>1</Speed>",
+    ) {
+        Ok(_) => {
+            logging::push(format!("Sonos {}: Play accepted", speaker.room));
+            Ok(())
+        }
+        Err(err) => {
+            // Sonos may stop answering Play until it has opened and buffered the stream.
+            let state = av(speaker, "GetTransportInfo", "<InstanceID>0</InstanceID>")
+                .ok()
+                .and_then(|info| text_of(&info, "CurrentTransportState"))
+                .unwrap_or_default();
+            logging::push(format!(
+                "Sonos {}: Play failed ({err}); transport state={state:?}",
+                speaker.room
+            ));
+            if is_stream_transport(&state) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn is_stream_transport(state: &str) -> bool {
+    state == "PLAYING" || state == "TRANSITIONING"
 }
 
 pub fn pause(speaker: &Speaker) -> Result<(), String> {
@@ -426,18 +503,6 @@ fn didl(track: &Track, url: &str) -> String {
         escape_xml(&track.artist),
         escape_xml(&track.artist),
         escape_xml(&track.album),
-        escape_xml(url),
-    )
-}
-
-fn didl_stream(url: &str) -> String {
-    format!(
-        "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">\
-         <item id=\"rustonos-desktop\" parentID=\"0\" restricted=\"1\">\
-         <dc:title>Desktop audio</dc:title><dc:creator>This PC</dc:creator><upnp:artist>This PC</upnp:artist><upnp:album>Windows default output</upnp:album>\
-         <upnp:class>object.item.audioItem.audioBroadcast</upnp:class>\
-         <res protocolInfo=\"http-get:*:audio/wav:*\">{}</res>\
-         </item></DIDL-Lite>",
         escape_xml(url),
     )
 }
@@ -533,14 +598,11 @@ mod tests {
     }
 
     #[test]
-    fn desktop_stream_metadata_is_a_live_broadcast() {
-        let xml = didl_stream("http://192.168.1.2:5555/stream.wav");
-        assert!(xml.contains("object.item.audioItem.audioBroadcast"));
-        assert!(xml.contains("http-get:*:audio/wav:*"));
-        let (title, artist, album) = parse_didl(&xml);
-        assert_eq!(title, "Desktop audio");
-        assert_eq!(artist, "This PC");
-        assert_eq!(album, "Windows default output");
+    fn stream_play_accepts_playing_and_transitioning_after_timeout() {
+        assert!(is_stream_transport("PLAYING"));
+        assert!(is_stream_transport("TRANSITIONING"));
+        assert!(!is_stream_transport("STOPPED"));
+        assert!(!is_stream_transport(""));
     }
 
     #[test]

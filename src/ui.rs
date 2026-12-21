@@ -8,6 +8,7 @@ use rune::{
 };
 
 use crate::app::{self, Showing, State};
+use crate::logging;
 use crate::model::{Tab, Track, clock, hash_str};
 
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
@@ -686,6 +687,7 @@ fn main(s: &State, cx: &mut Cx<State>, p: &Palette, insets: ChromeInsets) -> El 
             Tab::NowPlaying => now_playing(s, p),
             Tab::Library => library(s, p),
             Tab::Queue => queue(s, p),
+            Tab::Logs => logs(s, p),
         });
     if let Some((message, _)) = &s.toast {
         stage = stage.child(toast_bar(message, p));
@@ -751,6 +753,7 @@ fn tabs(s: &State, p: &Palette) -> El {
         (Tab::NowPlaying, "Now playing", "tab-now"),
         (Tab::Library, "Library", "tab-library"),
         (Tab::Queue, "Queue", "tab-queue"),
+        (Tab::Logs, "Logs", "tab-logs"),
     ];
     let mut bar = row()
         .key("tabs")
@@ -781,7 +784,10 @@ fn tabs(s: &State, p: &Palette) -> El {
                 })
                 .hover_fill(if active { p.surface_2 } else { p.hover })
                 .press_fill(p.press)
-                .on_press(move |s: &mut State| s.tab = tab)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.tab = tab;
+                    tx.request_poll();
+                })
                 .child(
                     text(label)
                         .font(TAB)
@@ -1799,6 +1805,111 @@ fn queue_row(s: &State, p: &Palette, index: usize) -> El {
                     if is_current { p.on_accent } else { p.muted },
                 )),
         )
+}
+
+// ---------------------------------------------------------------------------
+// Logs
+// ---------------------------------------------------------------------------
+
+fn logs(s: &State, p: &Palette) -> El {
+    let lines = if s.demo {
+        s.logs.clone()
+    } else {
+        logging::snapshot()
+    };
+    let summary = match logging::file_path() {
+        Some(path) if lines.is_empty() => format!("Empty · {}", path.display()),
+        Some(path) => format!("{} lines · {}", lines.len(), path.display()),
+        None => format!("{} lines", lines.len()),
+    };
+    let header = row()
+        .w_full()
+        .px(32.0)
+        .pt(24.0)
+        .pb(16.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Logs").font(H2).color(p.text))
+                .child(text(summary).font(META).color(p.muted).truncate()),
+        )
+        .child(
+            secondary_button("clear-logs", "Clear logs", p)
+                .on_press(|s: &mut State, tx: &mut Tx| app::clear_logs(s, tx)),
+        );
+
+    let body = if lines.is_empty() {
+        empty_screen(
+            p,
+            Icon::Queue,
+            "No activity yet",
+            "Discovery, playback, PC audio capture and stream requests appear here while Rustonos runs.",
+            vec![],
+        )
+    } else {
+        let mut list = col().w_full().px(24.0).pt(10.0).pb(24.0).gap(2.0);
+        for line in &lines {
+            let lower = line.to_ascii_lowercase();
+            let color = if lower.contains("failed")
+                || lower.contains("error")
+                || lower.contains("refused")
+                || lower.contains("rejected")
+            {
+                p.danger
+            } else if lower.contains("started")
+                || lower.contains("connected")
+                || lower.contains("accepted")
+                || lower.contains("playing")
+                || lower.contains("captured")
+            {
+                p.text
+            } else {
+                p.muted
+            };
+            list = list.child(
+                row()
+                    .w_full()
+                    .px(8.0)
+                    .py(3.0)
+                    .gap(10.0)
+                    .items_start()
+                    .radius(6.0)
+                    .hover_fill(p.hover)
+                    .child(
+                        text(line.clone())
+                            .font(TextStyle::new(11.5, 450.0).mono().lh(17.0))
+                            .color(color)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .wrap(),
+                    ),
+            );
+        }
+        col()
+            .key("logs-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: true,
+            })
+            .child(list)
+    };
+
+    col()
+        .key("logs")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(body)
 }
 
 // ---------------------------------------------------------------------------
