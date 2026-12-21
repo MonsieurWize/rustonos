@@ -11,7 +11,6 @@ mod library;
 mod model;
 mod server;
 mod sonos;
-mod sources;
 mod ui;
 
 use rune::{App, AppSpec, Titlebar};
@@ -22,7 +21,6 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("now", |s| s.load_demo("now")),
     ("paused", |s| s.load_demo("paused")),
     ("library", |s| s.load_demo("library")),
-    ("source", |s| s.load_demo("source")),
     ("queue", |s| s.load_demo("queue")),
     ("empty", |s| s.load_demo("empty")),
     ("library-empty", |s| s.load_demo("library-empty")),

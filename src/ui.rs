@@ -1290,11 +1290,6 @@ fn library(s: &State, p: &Palette) -> El {
         )
         .child(search)
         .child(
-            secondary_button("open-source", "YouTube", p)
-                .border(1.0, if s.source_open { p.accent } else { p.border })
-                .on_press(|s: &mut State| app::toggle_source_panel(s)),
-        )
-        .child(
             primary_button(
                 "add-music",
                 if s.importing {
@@ -1325,8 +1320,6 @@ fn library(s: &State, p: &Palette) -> El {
             vec![
                 primary_button("library-add", "Add music", Some(Icon::Plus), p)
                     .on_press(app::add_music_dialog),
-                secondary_button("library-youtube", "Add from YouTube", p)
-                    .on_press(|s: &mut State| app::toggle_source_panel(s)),
             ],
         )
     } else if shown == 0 {
@@ -1382,119 +1375,13 @@ fn library(s: &State, p: &Palette) -> El {
             )
     };
 
-    let mut view = col()
+    col()
         .key("library")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(toolbar);
-    if s.source_open {
-        view = view.child(source_panel(s, p));
-    }
-    view.child(body)
-}
-
-fn source_panel(s: &State, p: &Palette) -> El {
-    let input = text_input(&s.source_query, BODY)
-        .key("source-input")
-        .label("YouTube URL or search query")
-        .placeholder("https://youtube.com/watch?v=... or artist — title", p.faint)
-        .color(p.text)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(38.0)
-        .px(12.0)
-        .py(9.0)
-        .radius(10.0)
-        .fill(p.bg)
-        .border(1.0, p.border)
-        .on_edit(|s: &mut State| {
-            s.source_error = None;
-            &mut s.source_query
-        })
-        .on_key(
-            |s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx| match ev.key {
-                Key::Enter => {
-                    app::submit_source(s);
-                    true
-                }
-                Key::Escape => {
-                    app::close_source_panel(s);
-                    true
-                }
-                _ => false,
-            },
-        );
-
-    let mut panel = col()
-        .key("source-panel")
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .gap(10.0)
-        .radius(12.0)
-        .fill(p.surface)
-        .border(1.0, p.border)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("Add from YouTube").font(H3).color(p.text))
-                        .child(
-                            text("Paste a video link, playlist or search query. Cached locally via yt-dlp so Sonos can seek.")
-                                .font(SMALL)
-                                .color(p.muted)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    ghost_button("source-close", "Close", p)
-                        .h(28.0)
-                        .px(8.0)
-                        .on_press(|s: &mut State| app::close_source_panel(s)),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .child(input)
-                .child(
-                    primary_button(
-                        "source-submit",
-                        if s.source_busy {
-                            "Fetching…"
-                        } else {
-                            "Fetch & add"
-                        },
-                        Some(Icon::Drop),
-                        p,
-                    )
-                    .on_press(|s: &mut State| app::submit_source(s)),
-                ),
-        );
-
-    if let Some(err) = &s.source_error {
-        panel = panel.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(p.danger))
-                .child(text(err.clone()).font(SMALL).color(p.danger).wrap()),
-        );
-    }
-
-    el().w_full().px(32.0).pb(14.0).child(panel)
+        .child(toolbar)
+        .child(body)
 }
 
 fn list_head(labels: &[&str; 6], p: &Palette) -> El {
