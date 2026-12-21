@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
@@ -20,6 +21,7 @@ use crate::model::Track;
 #[derive(Clone)]
 pub struct MediaServer {
     port: u16,
+    stream_port: u16,
     ip: String,
     files: Arc<Mutex<HashMap<u64, (std::path::PathBuf, String)>>>,
     stream: Arc<AudioStream>,
@@ -37,25 +39,48 @@ impl MediaServer {
         let files: Arc<Mutex<HashMap<u64, (std::path::PathBuf, String)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let stream = Arc::new(AudioStream::new());
+
+        // Live audio uses a plain TCP listener instead of tiny_http: Sonos rejects
+        // chunked transfer encoding, and tiny_http always chunks responses of unknown length.
+        let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+            .map_err(|e| format!("Audio stream server could not bind: {e}"))?;
+        let stream_port = listener
+            .local_addr()
+            .map_err(|e| format!("Audio stream server has no TCP address: {e}"))?
+            .port();
+
         let worker = files.clone();
-        let worker_stream = Arc::clone(&stream);
         thread::Builder::new()
             .name("rustonos-media".into())
             .spawn(move || {
                 for request in server.incoming_requests() {
                     let worker = worker.clone();
-                    let stream = Arc::clone(&worker_stream);
                     // Range responses stream from disk; a dead client just ends this thread.
                     let _ = thread::Builder::new()
                         .name("rustonos-media-req".into())
-                        .spawn(move || handle(request, &worker, &stream));
+                        .spawn(move || handle(request, &worker));
                 }
             })
             .map_err(|e| format!("Media server thread failed: {e}"))?;
 
+        let accept_stream = Arc::clone(&stream);
+        thread::Builder::new()
+            .name("rustonos-stream".into())
+            .spawn(move || {
+                for connection in listener.incoming() {
+                    let Ok(connection) = connection else { continue };
+                    let audio = Arc::clone(&accept_stream);
+                    let _ = thread::Builder::new()
+                        .name("rustonos-stream-conn".into())
+                        .spawn(move || serve_stream(connection, &audio));
+                }
+            })
+            .map_err(|e| format!("Audio stream thread failed: {e}"))?;
+
         let ip = local_ipv4().to_string();
         Ok(Self {
             port,
+            stream_port,
             ip,
             files,
             stream,
@@ -87,14 +112,13 @@ impl MediaServer {
     }
 
     pub fn stream_url(&self) -> String {
-        format!("{}/stream.wav", self.base_url())
+        format!("http://{}:{}/stream.wav", self.ip, self.stream_port)
     }
 }
 
 fn handle(
     request: tiny_http::Request,
     files: &Mutex<HashMap<u64, (std::path::PathBuf, String)>>,
-    stream: &Arc<AudioStream>,
 ) {
     let head = request.method() == &Method::Head;
     if request.method() != &Method::Get && !head {
@@ -102,10 +126,6 @@ fn handle(
         return;
     }
     let path = request.url().split('?').next().unwrap_or("");
-    if path == "/stream.wav" {
-        handle_stream(request, stream, head);
-        return;
-    }
     let Some(rest) = path.strip_prefix("/media/") else {
         let _ = request.respond(Response::empty(StatusCode(404)));
         return;
@@ -203,48 +223,100 @@ fn handle(
     let _ = request.respond(response);
 }
 
-fn handle_stream(request: tiny_http::Request, stream: &Arc<AudioStream>, head: bool) {
-    if head {
-        if !stream.is_active() {
-            let _ = request.respond(Response::empty(StatusCode(404)));
-            return;
+/// Minimal HTTP/1.0 server for the endless WAV stream. Sonos closes the connection to stop.
+fn serve_stream(connection: TcpStream, audio: &Arc<AudioStream>) {
+    let _ = connection.set_nodelay(true);
+    let _ = connection.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = connection.set_write_timeout(Some(Duration::from_secs(15)));
+    let Ok(read_side) = connection.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_side);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("");
+    let path = raw_path.split('?').next().unwrap_or("");
+
+    let mut has_range = false;
+    let mut total_headers = 0usize;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_headers += n;
+                if total_headers > 16 * 1024 {
+                    return;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((name, _)) = line.split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("range") {
+                        has_range = true;
+                    }
+                }
+            }
+            Err(_) => return,
         }
-    } else {
-        let Some(reader) = stream.subscribe() else {
-            let _ = request.respond(Response::empty(StatusCode(404)));
-            return;
-        };
-        let headers = stream_headers();
-        let response = Response::new(StatusCode(200), headers, reader, None, None);
-        let _ = request.respond(response);
+    }
+
+    let head = method.eq_ignore_ascii_case("HEAD");
+    if !method.eq_ignore_ascii_case("GET") && !head {
+        let _ = write_response(&connection, "HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    if path != "/stream.wav" || !audio.is_active() {
+        let _ = write_response(&connection, "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    if has_range {
+        // Sonos probes WAV streams with Range headers as if they were seekable files.
+        let _ = write_response(
+            &connection,
+            "HTTP/1.0 416 Range Not Satisfiable\r\nConnection: close\r\nAccept-Ranges: none\r\nContent-Range: bytes */*\r\n\r\n",
+        );
         return;
     }
 
-    let response = Response::new(
-        StatusCode(200),
-        stream_headers(),
-        std::io::empty(),
-        None,
-        None,
-    );
-    let _ = request.respond(response);
+    let Some(mut source) = audio.subscribe() else {
+        let _ = write_response(&connection, "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let headers = "HTTP/1.0 200 OK\r\n\
+Content-Type: audio/wav\r\n\
+Connection: close\r\n\
+Cache-Control: no-cache, no-store\r\n\
+Accept-Ranges: none\r\n\
+transferMode.dlna.org: Streaming\r\n\
+contentFeatures.dlna.org: DLNA.ORG_PN=WAV;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n\r\n";
+    if write_response(&connection, headers).is_err() || head {
+        return;
+    }
+
+    let mut writer = &connection;
+    let mut buf = [0u8; 8192];
+    loop {
+        match source.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
 }
 
-fn stream_headers() -> Vec<Header> {
-    let mut headers = Vec::new();
-    let mut push = |name: &[u8], value: &str| {
-        if let Ok(h) = Header::from_bytes(name, value) {
-            headers.push(h);
-        }
-    };
-    push(b"Content-Type", "audio/wav");
-    push(b"transferMode.dlna.org", "Streaming");
-    push(
-        b"contentFeatures.dlna.org",
-        "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
-    );
-    push(b"Cache-Control", "no-store");
-    headers
+fn write_response(connection: &TcpStream, text: &str) -> std::io::Result<()> {
+    let mut writer = connection;
+    writer.write_all(text.as_bytes())
 }
 
 /// Parses `bytes=a-b`, `bytes=a-` or `bytes=-n` against `total`.
@@ -392,13 +464,20 @@ mod http_tests {
         let stream = server.stream();
 
         let missing = request(
-            server.port,
+            server.stream_port,
             "GET /stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         );
-        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+        assert!(missing.starts_with("HTTP/1.0 404"), "{missing}");
 
         let generation = stream.begin();
         stream.push(generation, &[0u8; 64]);
+
+        let ranged = request(
+            server.stream_port,
+            "GET /stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n",
+        );
+        assert!(ranged.starts_with("HTTP/1.0 416"), "{ranged}");
+
         let closer = {
             let stream = Arc::clone(&stream);
             std::thread::spawn(move || {
@@ -407,14 +486,18 @@ mod http_tests {
             })
         };
         let response = request(
-            server.port,
+            server.stream_port,
             "GET /stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         );
         closer.join().unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.starts_with("HTTP/1.0 200"));
         let lower = response.to_ascii_lowercase();
         assert!(lower.contains("content-type: audio/wav"), "{lower}");
+        assert!(lower.contains("connection: close"), "{lower}");
+        assert!(lower.contains("accept-ranges: none"), "{lower}");
+        assert!(lower.contains("dlna.org_pn=wav"), "{lower}");
         assert!(lower.contains("dlna.org_op=00"), "{lower}");
+        assert!(!lower.contains("transfer-encoding: chunked"), "{lower}");
         assert!(response.contains("RIFF") && response.contains("WAVE"));
     }
 }

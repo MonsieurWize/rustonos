@@ -89,10 +89,12 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
 - **Status**: `GetTransportInfo`, `GetPositionInfo` and `GetVolume` are polled about once a second
   while idle between commands; polling pauses while a command is in flight so stale state cannot
   overwrite the UI.
-- **PC audio**: on Windows, WASAPI loopback captures the default playback device and converts it to
-  48 kHz stereo 16-bit PCM into a small live buffer. The media server serves it at `/stream.wav` as
-  an endless WAV stream, and the speaker is pointed at it with `SetAVTransportURI` and an
-  `audioBroadcast` DIDL item.
+- **PC audio**: on Windows, WASAPI loopback captures the default playback device, converts its mix
+  format to 48 kHz stereo 16-bit PCM and feeds a small live buffer with one queue per listener.
+  A dedicated raw TCP server serves `/stream.wav` over HTTP/1.0 without chunked encoding (which
+  Sonos rejects), sends a streaming WAV header, rejects Range probes and pads silence while the PC
+  is quiet. The speaker is pointed at it with `SetAVTransportURI` and an `audioBroadcast` DIDL
+  item. Windows keeps using its normal output device; Rustonos mirrors it to Sonos.
 
 ## Limits
 

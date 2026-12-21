@@ -555,7 +555,7 @@ fn sidebar(s: &State, p: &Palette, insets: ChromeInsets) -> El {
 fn desktop_toggle(s: &State, p: &Palette) -> El {
     let on = s.desktop_enabled;
     let caption = if on {
-        "All PC sound is playing on your Sonos."
+        "All PC sound is mirrored to your Sonos."
     } else {
         "Stream all Windows sound to this speaker."
     };

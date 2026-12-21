@@ -1,9 +1,10 @@
 //! Streams this PC's system audio to Sonos.
 //!
 //! On Windows, the capture thread records the default playback device in loopback mode
-//! (WASAPI shared mode, converted to 48 kHz stereo 16-bit PCM) and pushes it into a small
-//! live ring buffer. The media server serves that buffer as an endless WAV stream at
-//! `/stream.wav`, which the active speaker plays without touching the library or queue.
+//! (WASAPI shared mode), converts the device mix format to 48 kHz stereo 16-bit PCM and
+//! pushes it into a small live buffer. Each HTTP client gets its own queue (Sonos often
+//! opens more than one connection), and the stream server writes the buffer out as an
+//! endless WAV file over plain HTTP/1.0 — no chunked encoding, which Sonos rejects.
 
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -17,22 +18,29 @@ pub const CHANNELS: u16 = 2;
 pub const BITS: u16 = 16;
 pub const BYTES_PER_FRAME: usize = (CHANNELS as usize) * (BITS as usize / 8);
 
-/// Keep at most a quarter second of unconsumed audio so a late connection stays live.
-const MAX_BUFFER_MS: usize = 250;
+/// Sonos keeps some audio in store; a short burst helps bridge Wi-Fi hiccups.
+const MAX_BUFFER_MS: usize = 400;
 const MAX_BUFFER_BYTES: usize = SAMPLE_RATE as usize * BYTES_PER_FRAME * MAX_BUFFER_MS / 1000;
-/// When no audio is playing Windows may not deliver packets; pad with 20 ms of silence.
+/// WASAPI loopback delivers nothing while the PC is silent; pad with 20 ms of silence.
 const SILENCE_MS: usize = 20;
 const SILENCE_BYTES: usize = SAMPLE_RATE as usize * BYTES_PER_FRAME * SILENCE_MS / 1000;
 const READ_WAIT: Duration = Duration::from_millis(SILENCE_MS as u64);
 
-struct StreamState {
+struct ClientState {
+    id: u64,
     buf: VecDeque<u8>,
+}
+
+struct StreamState {
     active: bool,
     generation: u64,
     error: Option<String>,
+    history: VecDeque<u8>,
+    clients: Vec<ClientState>,
+    next_client: u64,
 }
 
-/// Thread-safe live PCM buffer shared between the capture thread and the HTTP stream readers.
+/// Thread-safe live PCM buffer shared between the capture thread and HTTP stream readers.
 pub struct AudioStream {
     state: Mutex<StreamState>,
     cv: Condvar,
@@ -42,10 +50,12 @@ impl AudioStream {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(StreamState {
-                buf: VecDeque::with_capacity(MAX_BUFFER_BYTES),
                 active: false,
                 generation: 0,
                 error: None,
+                history: VecDeque::with_capacity(MAX_BUFFER_BYTES),
+                clients: Vec::new(),
+                next_client: 0,
             }),
             cv: Condvar::new(),
         }
@@ -56,7 +66,8 @@ impl AudioStream {
     pub fn begin(&self) -> u64 {
         let mut st = self.lock();
         st.generation = st.generation.wrapping_add(1);
-        st.buf.clear();
+        st.history.clear();
+        st.clients.clear();
         st.active = true;
         st.error = None;
         self.cv.notify_all();
@@ -69,16 +80,9 @@ impl AudioStream {
         if !st.active || st.generation != generation {
             return false;
         }
-        if bytes.len() >= MAX_BUFFER_BYTES {
-            st.buf.clear();
-            st.buf
-                .extend(&bytes[bytes.len() - MAX_BUFFER_BYTES..]);
-        } else {
-            st.buf.extend(bytes);
-            let excess = st.buf.len().saturating_sub(MAX_BUFFER_BYTES);
-            if excess > 0 {
-                st.buf.drain(..excess);
-            }
+        append_capped(&mut st.history, bytes);
+        for client in &mut st.clients {
+            append_capped(&mut client.buf, bytes);
         }
         self.cv.notify_all();
         true
@@ -89,7 +93,8 @@ impl AudioStream {
         let mut st = self.lock();
         if st.generation == generation {
             st.active = false;
-            st.buf.clear();
+            st.history.clear();
+            st.clients.clear();
             self.cv.notify_all();
         }
     }
@@ -100,7 +105,8 @@ impl AudioStream {
         let mut st = self.lock();
         if st.generation == generation {
             st.active = false;
-            st.buf.clear();
+            st.history.clear();
+            st.clients.clear();
             st.error = Some(message);
             self.cv.notify_all();
         }
@@ -114,14 +120,20 @@ impl AudioStream {
         self.lock().error.clone()
     }
 
+    /// Adds a listener with its own queue, primed with the recent burst.
     pub fn subscribe(self: &Arc<Self>) -> Option<StreamReader> {
-        let st = self.lock();
+        let mut st = self.lock();
         if !st.active {
             return None;
         }
+        let id = st.next_client;
+        st.next_client = st.next_client.wrapping_add(1);
+        let buf = st.history.clone();
+        st.clients.push(ClientState { id, buf });
         Some(StreamReader {
             stream: Arc::clone(self),
             generation: st.generation,
+            id,
             header: wav_header(),
             header_pos: 0,
         })
@@ -138,10 +150,24 @@ impl Default for AudioStream {
     }
 }
 
+fn append_capped(buf: &mut VecDeque<u8>, bytes: &[u8]) {
+    if bytes.len() >= MAX_BUFFER_BYTES {
+        buf.clear();
+        buf.extend(&bytes[bytes.len() - MAX_BUFFER_BYTES..]);
+        return;
+    }
+    buf.extend(bytes);
+    let excess = buf.len().saturating_sub(MAX_BUFFER_BYTES);
+    if excess > 0 {
+        buf.drain(..excess);
+    }
+}
+
 /// Reader for `/stream.wav`: WAV header followed by live PCM, with silence padding.
 pub struct StreamReader {
     stream: Arc<AudioStream>,
     generation: u64,
+    id: u64,
     header: [u8; 44],
     header_pos: usize,
 }
@@ -163,17 +189,27 @@ impl Read for StreamReader {
             if !st.active || st.generation != self.generation {
                 return Ok(0);
             }
-            if !st.buf.is_empty() {
-                let (first, second) = st.buf.as_slices();
-                let first_n = first.len().min(out.len());
-                out[..first_n].copy_from_slice(&first[..first_n]);
-                let mut copied = first_n;
-                if copied < out.len() {
-                    let second_n = second.len().min(out.len() - copied);
-                    out[copied..copied + second_n].copy_from_slice(&second[..second_n]);
-                    copied += second_n;
+            let copied = {
+                let Some(client) = st.clients.iter_mut().find(|c| c.id == self.id) else {
+                    return Ok(0);
+                };
+                if client.buf.is_empty() {
+                    0
+                } else {
+                    let (first, second) = client.buf.as_slices();
+                    let first_n = first.len().min(out.len());
+                    out[..first_n].copy_from_slice(&first[..first_n]);
+                    let mut copied = first_n;
+                    if copied < out.len() {
+                        let second_n = second.len().min(out.len() - copied);
+                        out[copied..copied + second_n].copy_from_slice(&second[..second_n]);
+                        copied += second_n;
+                    }
+                    client.buf.drain(..copied);
+                    copied
                 }
-                st.buf.drain(..copied);
+            };
+            if copied > 0 {
                 return Ok(copied);
             }
             let (guard, timeout) = self
@@ -194,8 +230,17 @@ impl Read for StreamReader {
     }
 }
 
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        let mut st = self.stream.lock();
+        if let Some(pos) = st.clients.iter().position(|c| c.id == self.id) {
+            st.clients.remove(pos);
+        }
+    }
+}
+
 /// Canonical 44-byte WAV header for an endless 48 kHz / stereo / 16-bit PCM stream.
-fn wav_header() -> [u8; 44] {
+pub fn wav_header() -> [u8; 44] {
     let byte_rate = SAMPLE_RATE * (CHANNELS as u32) * (BITS as u32 / 8);
     let block_align = CHANNELS * (BITS / 8);
     let mut h = [0u8; 44];
@@ -213,6 +258,169 @@ fn wav_header() -> [u8; 44] {
     h[36..40].copy_from_slice(b"data");
     h[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
     h
+}
+
+// ---------------------------------------------------------------------------
+// Mix-format conversion to 48 kHz stereo 16-bit PCM
+// ---------------------------------------------------------------------------
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleKind {
+    Float32,
+    Int,
+}
+
+/// Converts the Windows endpoint mix format into the stream's fixed PCM format.
+#[cfg(any(windows, test))]
+struct PcmConverter {
+    kind: SampleKind,
+    sample_bytes: usize,
+    block_align: usize,
+    channels: usize,
+    step: f64,
+    next_time: f64,
+    received: u64,
+    prev: Option<[f32; 2]>,
+}
+
+#[cfg(any(windows, test))]
+impl PcmConverter {
+    fn new(
+        kind: SampleKind,
+        bits: u16,
+        channels: u16,
+        sample_rate: u32,
+        block_align: u16,
+    ) -> Result<Self, String> {
+        let sample_bytes = match (kind, bits) {
+            (SampleKind::Float32, 32) => 4,
+            (SampleKind::Int, 16) => 2,
+            (SampleKind::Int, 24) => 3,
+            (SampleKind::Int, 32) => 4,
+            _ => {
+                return Err(format!(
+                    "Unsupported audio format ({kind:?}, {bits} bits)"
+                ));
+            }
+        };
+        if channels == 0 || sample_rate == 0 {
+            return Err("The playback device reported an invalid audio format.".into());
+        }
+        let expected_align = sample_bytes * channels as usize;
+        if block_align as usize != expected_align {
+            return Err("The playback device reported an unexpected frame layout.".into());
+        }
+        Ok(Self {
+            kind,
+            sample_bytes,
+            block_align: block_align as usize,
+            channels: channels as usize,
+            step: f64::from(sample_rate) / f64::from(SAMPLE_RATE),
+            next_time: 0.0,
+            received: 0,
+            prev: None,
+        })
+    }
+
+    fn convert(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let frame_count = bytes.len() / self.block_align;
+        if frame_count == 0 {
+            return Vec::new();
+        }
+
+        let mut frames = Vec::with_capacity(frame_count);
+        for i in 0..frame_count {
+            let base = i * self.block_align;
+            let left = self.read_sample(bytes, base);
+            let right = if self.channels >= 2 {
+                self.read_sample(bytes, base + self.sample_bytes)
+            } else {
+                left
+            };
+            frames.push([left, right]);
+        }
+
+        let packet_start = self.received as i64;
+        self.received += frame_count as u64;
+        let prev = self.prev;
+        let first_available = if prev.is_some() {
+            packet_start - 1
+        } else {
+            packet_start
+        };
+        let last_available = packet_start + frame_count as i64 - 1;
+        let get = |idx: i64| -> [f32; 2] {
+            if idx < packet_start {
+                prev.unwrap_or([0.0, 0.0])
+            } else {
+                frames[(idx - packet_start) as usize]
+            }
+        };
+
+        let mut out = Vec::with_capacity(
+            ((frame_count as f64 / self.step).ceil() as usize + 2) * BYTES_PER_FRAME,
+        );
+        let mut t = self.next_time;
+        loop {
+            let i0 = t.floor() as i64;
+            if i0 < first_available || i0 > last_available {
+                break;
+            }
+            let frac = (t - i0 as f64) as f32;
+            let frame = if frac == 0.0 {
+                get(i0)
+            } else {
+                if i0 + 1 > last_available {
+                    break;
+                }
+                let a = get(i0);
+                let b = get(i0 + 1);
+                [
+                    a[0] + (b[0] - a[0]) * frac,
+                    a[1] + (b[1] - a[1]) * frac,
+                ]
+            };
+            push_stereo(&mut out, frame);
+            t += self.step;
+        }
+        self.next_time = t;
+        self.prev = Some(frames[frame_count - 1]);
+        out
+    }
+
+    fn read_sample(&self, bytes: &[u8], offset: usize) -> f32 {
+        let s = &bytes[offset..offset + self.sample_bytes];
+        match (self.kind, self.sample_bytes) {
+            (SampleKind::Float32, 4) => {
+                let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                if v.is_finite() { v } else { 0.0 }
+            }
+            (SampleKind::Int, 2) => {
+                f32::from(i16::from_le_bytes([s[0], s[1]])) / 32_768.0
+            }
+            (SampleKind::Int, 3) => {
+                let raw = i32::from(s[0])
+                    | (i32::from(s[1]) << 8)
+                    | (i32::from(s[2]) << 16);
+                let signed = (raw << 8) >> 8;
+                signed as f32 / 8_388_608.0
+            }
+            (SampleKind::Int, 4) => {
+                let raw = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                raw as f32 / 2_147_483_648.0
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn push_stereo(out: &mut Vec<u8>, frame: [f32; 2]) {
+    for sample in frame {
+        let v = (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
 /// Handle to a running desktop-audio capture thread.
@@ -296,13 +504,13 @@ impl Drop for Capture {
 
 #[cfg(windows)]
 mod windows_capture {
-    use super::{AudioStream, BITS, CHANNELS, SAMPLE_RATE};
+    use super::{AudioStream, PcmConverter, SampleKind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
     use wasapi::{
         AudioCaptureClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode,
-        WaveFormat, WasapiError, initialize_mta,
+        WasapiError, initialize_mta,
     };
 
     pub fn run(
@@ -340,24 +548,32 @@ mod windows_capture {
             .get_iaudioclient()
             .map_err(|e| format!("Could not open the playback device: {e}"))?;
 
-        let format = WaveFormat::new(
-            BITS as usize,
-            BITS as usize,
-            SampleType::Int,
-            SAMPLE_RATE as usize,
-            CHANNELS as usize,
-            None,
-        );
+        let format = client
+            .get_mixformat()
+            .map_err(|e| format!("Could not read the playback format: {e}"))?;
         let (default_period, _) = client
             .get_device_period()
             .map_err(|e| format!("Could not read the audio period: {e}"))?;
         let mode = StreamMode::EventsShared {
-            autoconvert: true,
+            autoconvert: false,
             buffer_duration_hns: default_period,
         };
         client
             .initialize_client(&format, Direction::Capture, mode, None)
             .map_err(|e| format!("Could not open loopback capture: {e}"))?;
+
+        let kind = match format.get_subformat() {
+            Ok(SampleType::Float) => SampleKind::Float32,
+            Ok(SampleType::Int) => SampleKind::Int,
+            Err(e) => return Err(format!("Unsupported playback format: {e}")),
+        };
+        let mut converter = PcmConverter::new(
+            kind,
+            format.get_bitspersample(),
+            format.get_nchannels(),
+            format.get_samplespersec(),
+            format.get_blockalign() as u16,
+        )?;
 
         let event = client
             .set_get_eventhandle()
@@ -385,6 +601,7 @@ mod windows_capture {
             stop,
             &event,
             &capture_client,
+            &mut converter,
             &mut buffer,
             block_align,
         );
@@ -398,6 +615,7 @@ mod windows_capture {
         stop: &Arc<AtomicBool>,
         event: &Handle,
         capture_client: &AudioCaptureClient,
+        converter: &mut PcmConverter,
         buffer: &mut Vec<u8>,
         block_align: usize,
     ) -> Result<(), String> {
@@ -422,7 +640,8 @@ mod windows_capture {
                     .map_err(|e| format!("Loopback capture failed: {e}"))?;
                 if read_frames > 0 {
                     let bytes = read_frames as usize * block_align;
-                    if !stream.push(generation, &buffer[..bytes]) {
+                    let pcm = converter.convert(&buffer[..bytes]);
+                    if !pcm.is_empty() && !stream.push(generation, &pcm) {
                         return Ok(());
                     }
                 }
@@ -482,6 +701,27 @@ mod tests {
     }
 
     #[test]
+    fn multiple_subscribers_each_receive_the_same_audio() {
+        let stream = Arc::new(AudioStream::new());
+        let generation = stream.begin();
+        let mut first = stream.subscribe().unwrap();
+        let mut second = stream.subscribe().unwrap();
+        let mut header = [0u8; 44];
+        first.read_exact(&mut header).unwrap();
+        second.read_exact(&mut header).unwrap();
+
+        let pcm = [9u8, 8, 7, 6, 5, 4, 3, 2];
+        assert!(stream.push(generation, &pcm));
+        let mut a = [0u8; 8];
+        let mut b = [0u8; 8];
+        first.read_exact(&mut a).unwrap();
+        second.read_exact(&mut b).unwrap();
+        assert_eq!(a, pcm);
+        assert_eq!(b, pcm);
+        stream.end(generation);
+    }
+
+    #[test]
     fn active_stream_pads_silence_when_nothing_is_playing() {
         let stream = Arc::new(AudioStream::new());
         let generation = stream.begin();
@@ -526,5 +766,68 @@ mod tests {
         assert_eq!(reader.read(&mut tail).unwrap(), 0);
         assert!(!stream.is_active());
         assert_eq!(stream.error().as_deref(), Some("device unplugged"));
+    }
+
+    #[test]
+    fn converts_float_stereo_to_16_bit_pcm() {
+        let mut conv = PcmConverter::new(SampleKind::Float32, 32, 2, 48_000, 8).unwrap();
+        let input: Vec<u8> = [0.0f32, 1.0, -1.0, 0.5]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let out = conv.convert(&input);
+        let samples: Vec<i16> = out
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(samples, vec![0, 32_767, -32_768, 16_384]);
+    }
+
+    #[test]
+    fn converts_integer_formats_and_mono() {
+        let mut conv = PcmConverter::new(SampleKind::Int, 16, 1, 48_000, 2).unwrap();
+        let input: Vec<u8> = [16_384i16, -16_384]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let out = conv.convert(&input);
+        let samples: Vec<i16> = out
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(samples, vec![16_384, 16_384, -16_384, -16_384]);
+
+        let mut conv24 = PcmConverter::new(SampleKind::Int, 24, 2, 48_000, 6).unwrap();
+        let sample = [0x00u8, 0x00, 0x40]; // 0x400000 = +0.5
+        let mut input = Vec::new();
+        input.extend_from_slice(&sample);
+        input.extend_from_slice(&sample);
+        let out = conv24.convert(&input);
+        let samples: Vec<i16> = out
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(samples, vec![16_384, 16_384]);
+    }
+
+    #[test]
+    fn resamples_44k1_to_48k_continuously() {
+        let mut conv = PcmConverter::new(SampleKind::Int, 16, 2, 44_100, 4).unwrap();
+        let frame = [1000i16, -1000i16];
+        let mut input = Vec::new();
+        for _ in 0..441 {
+            for s in frame {
+                input.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let out = conv.convert(&input);
+        let frames = out.len() / 4;
+        // 10 ms at 44.1 kHz is about 480 frames at 48 kHz (one frame waits for the next packet).
+        assert!((474..=481).contains(&frames), "{frames} frames");
+        let samples: Vec<i16> = out
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(&samples[..2], &[1000, -1000]);
     }
 }
