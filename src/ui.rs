@@ -3,12 +3,15 @@
 use std::borrow::Cow;
 
 use rune::{
-    Align, Color, Cursor, Cx, El, GridTrack, GrowthSpec, Key, LineCap, ScrollSpec, Shape,
-    TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
+    Align, ChromeInsets, Color, Cursor, Cx, El, GridTrack, GrowthSpec, Key, LineCap, ScrollSpec,
+    Shape, TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
 };
 
 use crate::app::{self, Showing, State};
 use crate::model::{Tab, Track, clock, hash_str};
+
+/// Height of the custom titlebar band holding the window caption buttons (min / max / close).
+pub const TITLEBAR_H: f32 = 34.0;
 
 // ---------------------------------------------------------------------------
 // Type scale
@@ -334,12 +337,15 @@ fn system_dark(cx: &Cx<State>) -> bool {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = palette(system_dark(cx));
+    cx.caption_color(p.text);
+    cx.titlebar_height(TITLEBAR_H);
+    let insets = cx.chrome_insets();
     let root = row()
         .w_full()
         .h_full()
         .fill(p.bg)
-        .child(sidebar(s, &p))
-        .child(main(s, cx, &p))
+        .child(sidebar(s, &p, insets))
+        .child(main(s, cx, &p, insets))
         .on_drop_files(|s: &mut State, files, _tx| {
             s.drop_hover = false;
             app::import_paths(s, files.to_vec());
@@ -358,14 +364,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 // Sidebar
 // ---------------------------------------------------------------------------
 
-fn sidebar(s: &State, p: &Palette) -> El {
+fn sidebar(s: &State, p: &Palette, insets: ChromeInsets) -> El {
+    let brand_top = if insets.leading > 0.0 {
+        insets.height.max(TITLEBAR_H) + 6.0
+    } else {
+        26.0
+    };
     let brand = row()
         .w_full()
         .px(20.0)
-        .pt(22.0)
+        .pt(brand_top)
         .pb(18.0)
         .gap(10.0)
         .items_center()
+        .window_drag()
         .child(logo(p))
         .child(
             col()
@@ -576,15 +588,25 @@ fn source_card(s: &State, p: &Palette) -> El {
 // Main stage
 // ---------------------------------------------------------------------------
 
-fn main(s: &State, cx: &mut Cx<State>, p: &Palette) -> El {
+fn main(s: &State, cx: &mut Cx<State>, p: &Palette, insets: ChromeInsets) -> El {
+    let has_chrome = insets.trailing > 0.0 || insets.leading > 0.0;
+    let bar_h = if has_chrome {
+        insets.height.max(TITLEBAR_H)
+    } else {
+        0.0
+    };
     let mut stage = col()
         .key("main")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
-        .fill(p.bg)
-        .child(header(s, p))
+        .fill(p.bg);
+    if bar_h > 0.0 {
+        stage = stage.child(titlebar(bar_h, insets));
+    }
+    stage = stage
+        .child(header(s, p, has_chrome))
         .child(el().h(1.0).w_full().fill(p.hairline))
         .child(match s.tab {
             Tab::NowPlaying => now_playing(s, p),
@@ -598,7 +620,16 @@ fn main(s: &State, cx: &mut Cx<State>, p: &Palette) -> El {
     stage
 }
 
-fn header(s: &State, p: &Palette) -> El {
+fn titlebar(height: f32, insets: ChromeInsets) -> El {
+    row()
+        .key("titlebar")
+        .w_full()
+        .h(height)
+        .pr(insets.trailing)
+        .window_drag()
+}
+
+fn header(s: &State, p: &Palette, compact: bool) -> El {
     let room = s
         .active_speaker()
         .map(|sp| sp.room.clone())
@@ -611,13 +642,13 @@ fn header(s: &State, p: &Palette) -> El {
     } else {
         p.muted
     };
-    row()
+    let row_el = row()
         .key("header")
         .w_full()
-        .h(72.0)
         .px(28.0)
         .gap(16.0)
         .items_center()
+        .window_drag()
         .child(
             col()
                 .grow(1.0)
@@ -633,7 +664,12 @@ fn header(s: &State, p: &Palette) -> El {
                         .child(text(line).font(META).color(p.muted).truncate()),
                 ),
         )
-        .child(tabs(s, p))
+        .child(tabs(s, p));
+    if compact {
+        row_el.h(56.0).pb(12.0)
+    } else {
+        row_el.h(72.0)
+    }
 }
 
 fn tabs(s: &State, p: &Palette) -> El {

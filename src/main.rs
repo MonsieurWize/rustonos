@@ -13,7 +13,7 @@ mod server;
 mod sonos;
 mod ui;
 
-use rune::{App, AppSpec};
+use rune::{App, AppSpec, Titlebar};
 
 use crate::app::State;
 
@@ -41,7 +41,7 @@ fn main() {
         ..AppSpec::new("Rustonos", (1180.0, 760.0), || unreachable!(), ui::view)
     };
     rune::set_app_id("dev.rustonos.app");
-    let app = App::new(spec);
+    let app = App::new(spec).titlebar(Titlebar::new(ui::TITLEBAR_H));
     let handle = app.handle();
     app.init(move || State::new(handle)).run();
 }

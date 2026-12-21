@@ -15,8 +15,9 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
   each track and drives playback over UPnP AVTransport and RenderingControl.
 - **Controls the speaker**: play/pause, previous/next, seek, volume, and the Sonos queue, with
   status refreshed once a second.
-- **Fits the desktop**: dark and light themes that follow Windows, keyboard navigation, focus
-  states, empty states, and a full-window drop target.
+- **Fits the desktop**: frameless window with integrated minimize, maximize and close controls
+  (plus dragging, Aero Snap and Windows 11 Snap Layouts), dark and light themes that follow
+  Windows, keyboard navigation, focus states, empty states, and a full-window drop target.
 
 ## Build and run on Windows
 
