@@ -35,11 +35,10 @@ pub struct State {
     pub visible_keys: Vec<String>,
     pub importing: bool,
 
-    // Online sources (YouTube with auto-bootstrapped yt-dlp).
+    // Online sources (YouTube via yt-dlp).
     pub source_open: bool,
     pub source_query: TextEdit,
     pub source_busy: bool,
-    pub source_status: Option<String>,
     pub source_error: Option<String>,
 
     // Playback.
@@ -91,7 +90,6 @@ impl State {
             source_open: false,
             source_query: TextEdit::new(""),
             source_busy: false,
-            source_status: None,
             source_error: None,
             playback: Playback::default(),
             queue: Vec::new(),
@@ -614,21 +612,12 @@ pub fn submit_source(s: &mut State) {
     }
 
     s.source_busy = true;
-    s.source_status = Some("Preparing…".into());
     s.source_error = None;
     let handle = s.handle.clone();
-    let status_handle = handle.clone();
     let spawned = task::spawn("fetch source", move || {
-        let result = sources::fetch(&raw, move |msg| {
-            let msg = msg.to_string();
-            status_handle.update(move |s: &mut State, tx: &mut Tx| {
-                s.source_status = Some(msg);
-                tx.request_poll();
-            });
-        });
+        let result = sources::fetch(&raw);
         handle.update(move |s: &mut State, tx: &mut Tx| {
             s.source_busy = false;
-            s.source_status = None;
             match result {
                 Ok(found) => {
                     if let Some(server) = &s.server {
@@ -662,8 +651,7 @@ pub fn submit_source(s: &mut State) {
     });
     if let Err(err) = spawned {
         s.source_busy = false;
-        s.source_status = None;
-        s.source_error = Some(format!("Could not start YouTube fetch: {err}"));
+        s.source_error = Some(format!("Could not start yt-dlp: {err}"));
     }
 }
 

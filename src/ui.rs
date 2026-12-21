@@ -1449,7 +1449,7 @@ fn source_panel(s: &State, p: &Palette) -> El {
                         .gap(2.0)
                         .child(text("Add from YouTube").font(H3).color(p.text))
                         .child(
-                            text("Paste a video link, playlist or search query. Nothing to install — cached locally so Sonos can seek.")
+                            text("Paste a video link, playlist or search query. Cached locally via yt-dlp so Sonos can seek.")
                                 .font(SMALL)
                                 .color(p.muted)
                                 .wrap(),
@@ -1482,17 +1482,6 @@ fn source_panel(s: &State, p: &Palette) -> El {
                     .on_press(|s: &mut State| app::submit_source(s)),
                 ),
         );
-
-    if let Some(status) = &s.source_status {
-        panel = panel.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent))
-                .child(text(status.clone()).font(SMALL).color(p.muted).wrap()),
-        );
-    }
 
     if let Some(err) = &s.source_error {
         panel = panel.child(
