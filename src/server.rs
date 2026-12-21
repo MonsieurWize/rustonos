@@ -13,6 +13,7 @@ use std::thread;
 
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
+use crate::desktop::AudioStream;
 use crate::library::content_type;
 use crate::model::Track;
 
@@ -21,6 +22,7 @@ pub struct MediaServer {
     port: u16,
     ip: String,
     files: Arc<Mutex<HashMap<u64, (std::path::PathBuf, String)>>>,
+    stream: Arc<AudioStream>,
 }
 
 impl MediaServer {
@@ -34,22 +36,30 @@ impl MediaServer {
             .ok_or_else(|| "Media server has no TCP address".to_string())?;
         let files: Arc<Mutex<HashMap<u64, (std::path::PathBuf, String)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let stream = Arc::new(AudioStream::new());
         let worker = files.clone();
+        let worker_stream = Arc::clone(&stream);
         thread::Builder::new()
             .name("rustonos-media".into())
             .spawn(move || {
                 for request in server.incoming_requests() {
                     let worker = worker.clone();
+                    let stream = Arc::clone(&worker_stream);
                     // Range responses stream from disk; a dead client just ends this thread.
                     let _ = thread::Builder::new()
                         .name("rustonos-media-req".into())
-                        .spawn(move || handle(request, &worker));
+                        .spawn(move || handle(request, &worker, &stream));
                 }
             })
             .map_err(|e| format!("Media server thread failed: {e}"))?;
 
         let ip = local_ipv4().to_string();
-        Ok(Self { port, ip, files })
+        Ok(Self {
+            port,
+            ip,
+            files,
+            stream,
+        })
     }
 
     pub fn register(&self, tracks: &[Track]) {
@@ -70,15 +80,32 @@ impl MediaServer {
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.ip, self.port)
     }
+
+    /// Live desktop-audio buffer served at `/stream.wav`.
+    pub fn stream(&self) -> Arc<AudioStream> {
+        Arc::clone(&self.stream)
+    }
+
+    pub fn stream_url(&self) -> String {
+        format!("{}/stream.wav", self.base_url())
+    }
 }
 
-fn handle(request: tiny_http::Request, files: &Mutex<HashMap<u64, (std::path::PathBuf, String)>>) {
+fn handle(
+    request: tiny_http::Request,
+    files: &Mutex<HashMap<u64, (std::path::PathBuf, String)>>,
+    stream: &Arc<AudioStream>,
+) {
     let head = request.method() == &Method::Head;
     if request.method() != &Method::Get && !head {
         let _ = request.respond(Response::empty(StatusCode(405)));
         return;
     }
     let path = request.url().split('?').next().unwrap_or("");
+    if path == "/stream.wav" {
+        handle_stream(request, stream, head);
+        return;
+    }
     let Some(rest) = path.strip_prefix("/media/") else {
         let _ = request.respond(Response::empty(StatusCode(404)));
         return;
@@ -174,6 +201,50 @@ fn handle(request: tiny_http::Request, files: &Mutex<HashMap<u64, (std::path::Pa
         None,
     );
     let _ = request.respond(response);
+}
+
+fn handle_stream(request: tiny_http::Request, stream: &Arc<AudioStream>, head: bool) {
+    if head {
+        if !stream.is_active() {
+            let _ = request.respond(Response::empty(StatusCode(404)));
+            return;
+        }
+    } else {
+        let Some(reader) = stream.subscribe() else {
+            let _ = request.respond(Response::empty(StatusCode(404)));
+            return;
+        };
+        let headers = stream_headers();
+        let response = Response::new(StatusCode(200), headers, reader, None, None);
+        let _ = request.respond(response);
+        return;
+    }
+
+    let response = Response::new(
+        StatusCode(200),
+        stream_headers(),
+        std::io::empty(),
+        None,
+        None,
+    );
+    let _ = request.respond(response);
+}
+
+fn stream_headers() -> Vec<Header> {
+    let mut headers = Vec::new();
+    let mut push = |name: &[u8], value: &str| {
+        if let Ok(h) = Header::from_bytes(name, value) {
+            headers.push(h);
+        }
+    };
+    push(b"Content-Type", "audio/wav");
+    push(b"transferMode.dlna.org", "Streaming");
+    push(
+        b"contentFeatures.dlna.org",
+        "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+    );
+    push(b"Cache-Control", "no-store");
+    headers
 }
 
 /// Parses `bytes=a-b`, `bytes=a-` or `bytes=-n` against `total`.
@@ -313,5 +384,37 @@ mod http_tests {
         );
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serves_live_desktop_audio_stream() {
+        let server = MediaServer::start().unwrap();
+        let stream = server.stream();
+
+        let missing = request(
+            server.port,
+            "GET /stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+        let generation = stream.begin();
+        stream.push(generation, &[0u8; 64]);
+        let closer = {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                stream.end(generation);
+            })
+        };
+        let response = request(
+            server.port,
+            "GET /stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        closer.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let lower = response.to_ascii_lowercase();
+        assert!(lower.contains("content-type: audio/wav"), "{lower}");
+        assert!(lower.contains("dlna.org_op=00"), "{lower}");
+        assert!(response.contains("RIFF") && response.contains("WAVE"));
     }
 }

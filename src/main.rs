@@ -7,6 +7,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod desktop;
 mod library;
 mod model;
 mod server;
@@ -20,6 +21,7 @@ use crate::app::State;
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("now", |s| s.load_demo("now")),
     ("paused", |s| s.load_demo("paused")),
+    ("desktop", |s| s.load_demo("desktop")),
     ("library", |s| s.load_demo("library")),
     ("queue", |s| s.load_demo("queue")),
     ("empty", |s| s.load_demo("empty")),

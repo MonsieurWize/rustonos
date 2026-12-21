@@ -16,6 +16,9 @@ lofty = "0.26"
 if-addrs = "0.16"
 percent-encoding = "2"
 
+[target.'cfg(windows)'.dependencies]
+wasapi = "=0.28.0"
+
 [profile.dev]
 opt-level = 1
 

@@ -121,6 +121,7 @@ enum Icon {
     Search,
     Speaker,
     Drop,
+    Check,
 }
 
 fn icon(kind: Icon, size: f32, color: Color) -> El {
@@ -254,6 +255,21 @@ fn icon_shape(kind: Icon, w: f32, h: f32, c: Color) -> Shape {
                 [0.2 * w, 0.86 * h],
                 [0.8 * w, 0.86 * h],
                 0.1 * w,
+                LineCap::Round,
+                c,
+            ),
+        Icon::Check => s
+            .line(
+                [0.16 * w, 0.52 * h],
+                [0.4 * w, 0.76 * h],
+                0.12 * w,
+                LineCap::Round,
+                c,
+            )
+            .line(
+                [0.4 * w, 0.76 * h],
+                [0.84 * w, 0.26 * h],
+                0.12 * w,
                 LineCap::Round,
                 c,
             ),
@@ -526,7 +542,65 @@ fn sidebar(s: &State, p: &Palette, insets: ChromeInsets) -> El {
                 .pb(12.0)
                 .child(list),
         )
-        .child(col().w_full().padding(14.0).child(card))
+        .child(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(8.0)
+                .child(card)
+                .child(desktop_toggle(s, p)),
+        )
+}
+
+fn desktop_toggle(s: &State, p: &Palette) -> El {
+    let on = s.desktop_enabled;
+    let caption = if on {
+        "All PC sound is playing on your Sonos."
+    } else {
+        "Stream all Windows sound to this speaker."
+    };
+    row()
+        .key("desktop-audio")
+        .role("checkbox")
+        .label("Use Sonos as Windows audio output")
+        .checked(on)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(6.0)
+        .py(5.0)
+        .gap(9.0)
+        .items_start()
+        .radius(9.0)
+        .hover_fill(p.hover)
+        .press_fill(p.press)
+        .on_press(|s: &mut State, tx: &mut Tx| app::toggle_desktop_audio(s, tx))
+        .child(
+            el().size(16.0, 16.0)
+                .mt(1.0)
+                .radius(5.0)
+                .center()
+                .fill(if on { p.accent } else { p.surface })
+                .border(1.0, if on { p.accent } else { p.border })
+                .child(if on {
+                    icon(Icon::Check, 10.0, p.on_accent)
+                } else {
+                    el()
+                }),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text("Use Sonos for PC audio")
+                        .font(SMALL)
+                        .color(if on { p.text } else { p.muted }),
+                )
+                .child(text(caption).font(TINY).color(p.faint).wrap()),
+        )
 }
 
 fn logo(p: &Palette) -> El {
@@ -858,7 +932,7 @@ fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
         .gap(14.0)
         .pt(20.0)
         .child(progress_block(s, duration, elapsed, p))
-        .child(transport_row(s, playing, p))
+        .child(transport_row(s, playing, showing.live, p))
         .child(volume_row(s, p));
 
     let info = col()
@@ -869,7 +943,25 @@ fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
         .child(meta)
         .child(controls);
 
-    let source = if showing.from_queue && !s.queue.is_empty() {
+    let source = if showing.live {
+        let room = s
+            .active_speaker()
+            .map(|sp| sp.room.clone())
+            .unwrap_or_else(|| "Sonos".to_string());
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(text("LIVE FROM THIS PC").font(OVERLINE).color(p.accent))
+            .child(
+                text(format!(
+                    "All Windows sound is streaming to {room}. Uncheck PC audio in the sidebar to stop."
+                ))
+                .font(SMALL)
+                .color(p.muted)
+                .truncate(),
+            )
+    } else if showing.from_queue && !s.queue.is_empty() {
         queue_strip(s, p)
     } else {
         row()
@@ -1060,16 +1152,35 @@ fn progress_block(_s: &State, duration: u32, elapsed: u32, p: &Palette) -> El {
     )
 }
 
-fn transport_row(s: &State, playing: bool, p: &Palette) -> El {
+fn transport_row(s: &State, playing: bool, live: bool, p: &Palette) -> El {
+    let prev = round_button("prev", Icon::Prev, 44.0, false, p).label("Previous track");
+    let prev = if live {
+        prev.disabled(true).opacity(0.35)
+    } else {
+        prev.on_press(|s: &mut State| app::previous_track(s))
+    };
+    let next = round_button("next", Icon::Next, 44.0, false, p).label("Next track");
+    let next = if live {
+        next.disabled(true).opacity(0.35)
+    } else {
+        next.on_press(|s: &mut State| app::next_track(s))
+    };
+    let position = if live {
+        text("LIVE").font(MONO).color(p.accent)
+    } else {
+        text(format!(
+            "Track {} of {}",
+            s.current.map(|i| i + 1).unwrap_or(0).max(1),
+            s.queue.len().max(1)
+        ))
+        .font(MONO)
+        .color(p.faint)
+    };
     row()
         .w_full()
         .gap(14.0)
         .items_center()
-        .child(
-            round_button("prev", Icon::Prev, 44.0, false, p)
-                .label("Previous track")
-                .on_press(|s: &mut State| app::previous_track(s)),
-        )
+        .child(prev)
         .child(
             el().key("play-pause")
                 .role("button")
@@ -1092,21 +1203,9 @@ fn transport_row(s: &State, playing: bool, p: &Palette) -> El {
                     p.on_accent,
                 )),
         )
-        .child(
-            round_button("next", Icon::Next, 44.0, false, p)
-                .label("Next track")
-                .on_press(|s: &mut State| app::next_track(s)),
-        )
+        .child(next)
         .child(el().grow(1.0))
-        .child(
-            text(format!(
-                "Track {} of {}",
-                s.current.map(|i| i + 1).unwrap_or(0).max(1),
-                s.queue.len().max(1)
-            ))
-            .font(MONO)
-            .color(p.faint),
-        )
+        .child(position)
 }
 
 fn round_button(key: &str, kind: Icon, size: f32, accent: bool, p: &Palette) -> El {

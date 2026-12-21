@@ -7,6 +7,7 @@ use std::time::Duration;
 use rune::task;
 use rune::{AppHandle, FileDialogOptions, Latest, TextEdit, Tx, Waker};
 
+use crate::desktop;
 use crate::library;
 use crate::model::{Playback, Speaker, Tab, Track, hash_str};
 use crate::server::MediaServer;
@@ -46,6 +47,10 @@ pub struct State {
     pub dragging_volume: bool,
     pub seek_preview: Option<u32>,
     pub last_request: f64,
+
+    // PC audio: Windows loopback streamed straight to the active speaker.
+    pub desktop_enabled: bool,
+    desktop_capture: Option<desktop::Capture>,
     /// Speaker commands currently in flight; status polling pauses so stale state
     /// cannot overwrite optimistic updates.
     pub pending: usize,
@@ -89,6 +94,8 @@ impl State {
             dragging_volume: false,
             seek_preview: None,
             last_request: -10.0,
+            desktop_enabled: false,
+            desktop_capture: None,
             pending: 0,
             tab: Tab::NowPlaying,
             frame: 0.0,
@@ -174,6 +181,18 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = false;
 
+    if s.desktop_enabled && !s.server.as_ref().is_some_and(|srv| srv.stream().is_active()) {
+        let err = s.server.as_ref().and_then(|srv| srv.stream().error());
+        stop_desktop_capture(s);
+        match err {
+            Some(err) => s.toast(format!("PC audio: {}", short_error(&err))),
+            None => s.toast("PC audio capture stopped."),
+        }
+        s.reset_playback_view();
+        changed = true;
+        tx.instant();
+    }
+
     if let Some(found) = s.scan.take() {
         let previous = s.active_speaker().map(|sp| sp.id.clone());
         s.speakers = found;
@@ -184,6 +203,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             .or_else(|| (!s.speakers.is_empty()).then_some(0));
         // A different speaker is selected: its playback is not our local queue.
         if s.active_speaker().map(|sp| sp.id.clone()) != previous {
+            stop_desktop_capture(s);
             s.reset_playback_view();
         }
         if s.speakers.is_empty() {
@@ -263,6 +283,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn stop_desktop_capture(s: &mut State) {
+    s.desktop_enabled = false;
+    if let Some(capture) = s.desktop_capture.take() {
+        capture.stop();
+    }
+}
+
 impl State {
     fn reset_playback_view(&mut self) {
         self.playback = Playback::default();
@@ -293,8 +320,21 @@ pub fn select_speaker(s: &mut State, index: usize, tx: &mut Tx) {
     if index >= s.speakers.len() || s.active == Some(index) {
         return;
     }
+    let was_desktop = s.desktop_enabled;
+    let previous = was_desktop.then(|| s.active_speaker().cloned()).flatten();
+    if was_desktop {
+        stop_desktop_capture(s);
+    }
     s.active = Some(index);
     s.reset_playback_view();
+    if let Some(old) = previous {
+        let _ = task::spawn("stop PC audio", move || {
+            let _ = sonos::stop(&old);
+        });
+    }
+    if was_desktop {
+        start_desktop_audio(s);
+    }
     tx.request_poll();
 }
 
@@ -340,6 +380,9 @@ fn media_urls(s: &State, tracks: &[Track]) -> Option<Vec<String>> {
 pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
     if queue.is_empty() || index >= queue.len() {
         return;
+    }
+    if s.desktop_enabled || s.desktop_capture.is_some() {
+        stop_desktop_capture(s);
     }
     let Some(server) = s.server.clone() else {
         s.toast("Local media server is not running. Restart Rustonos.");
@@ -431,6 +474,9 @@ pub fn toggle_play(s: &mut State) {
 }
 
 pub fn next_track(s: &mut State) {
+    if s.desktop_enabled {
+        return;
+    }
     if let Some(i) = s.current {
         if i + 1 < s.queue.len() {
             s.current = Some(i + 1);
@@ -443,6 +489,9 @@ pub fn next_track(s: &mut State) {
 }
 
 pub fn previous_track(s: &mut State) {
+    if s.desktop_enabled {
+        return;
+    }
     if let Some(i) = s.current {
         if i > 0 {
             s.current = Some(i - 1);
@@ -473,6 +522,7 @@ pub fn nudge_seek(s: &mut State, delta: i32) {
 }
 
 pub fn clear_queue(s: &mut State) {
+    stop_desktop_capture(s);
     s.queue.clear();
     s.current = None;
     s.now_track = None;
@@ -485,6 +535,100 @@ pub fn clear_queue(s: &mut State) {
         let _ = sonos::av_clear(&speaker);
         sonos::stop(&speaker)
     });
+}
+
+// ---------------------------------------------------------------------------
+// PC audio (Windows system loopback streamed to the speaker)
+// ---------------------------------------------------------------------------
+
+/// Sidebar checkbox: play this PC's sound on the active Sonos instead of the library.
+pub fn toggle_desktop_audio(s: &mut State, tx: &mut Tx) {
+    if s.desktop_enabled || s.desktop_capture.is_some() {
+        stop_desktop_audio(s);
+    } else {
+        start_desktop_audio(s);
+    }
+    tx.request_poll();
+}
+
+fn start_desktop_audio(s: &mut State) {
+    if s.desktop_enabled {
+        return;
+    }
+    let Some(speaker) = s.active_speaker().cloned() else {
+        s.toast("Select a Sonos speaker first.");
+        return;
+    };
+    let Some(server) = s.server.clone() else {
+        s.toast("Local media server is not running. Restart Rustonos.");
+        return;
+    };
+    match desktop::Capture::start(server.stream()) {
+        Ok(capture) => {
+            s.desktop_capture = Some(capture);
+            s.desktop_enabled = true;
+            s.queue.clear();
+            s.current = None;
+            s.now_track = None;
+            s.seek_preview = None;
+            s.playback = Playback {
+                state: "PLAYING".into(),
+                title: "Desktop audio".into(),
+                artist: "This PC".into(),
+                album: "Windows default output".into(),
+                position: 0,
+                duration: 0,
+                volume: s.volume,
+                track_no: 0,
+            };
+            send_desktop_stream(s, speaker, server.stream_url());
+        }
+        Err(err) => {
+            s.desktop_enabled = false;
+            s.toast(format!("PC audio: {}", short_error(&err)));
+        }
+    }
+}
+
+fn stop_desktop_audio(s: &mut State) {
+    if !s.desktop_enabled && s.desktop_capture.is_none() {
+        return;
+    }
+    stop_desktop_capture(s);
+    s.seek_preview = None;
+    s.playback = Playback {
+        volume: s.playback.volume,
+        ..Playback::default()
+    };
+    run_command(s, "stop PC audio", |speaker| sonos::stop(&speaker));
+}
+
+fn send_desktop_stream(s: &mut State, speaker: Speaker, url: String) {
+    let handle = s.handle.clone();
+    s.pending += 1;
+    let spawned = task::spawn("PC audio", move || {
+        let result = sonos::play_stream(&speaker, &url);
+        handle.update(move |s: &mut State, tx: &mut Tx| {
+            s.pending = s.pending.saturating_sub(1);
+            if let Err(err) = result {
+                if s.desktop_enabled {
+                    stop_desktop_capture(s);
+                    s.playback = Playback {
+                        volume: s.playback.volume,
+                        ..Playback::default()
+                    };
+                    s.toast(format!("PC audio: {}", short_error(&err)));
+                }
+            }
+            s.last_request = -10.0;
+            tx.request_poll();
+        });
+    });
+    if let Err(err) = spawned {
+        s.pending = s.pending.saturating_sub(1);
+        stop_desktop_capture(s);
+        s.toast(format!("Could not start PC audio: {err}"));
+    }
 }
 
 /// Sets volume locally while dragging. Call [`commit_volume`] when the drag ends.
@@ -590,9 +734,21 @@ pub struct Showing {
     pub duration: u32,
     pub elapsed: u32,
     pub from_queue: bool,
+    pub live: bool,
 }
 
 pub fn now_showing(s: &State) -> Option<Showing> {
+    if s.desktop_enabled {
+        return Some(Showing {
+            title: "Desktop audio".into(),
+            artist: "This PC".into(),
+            album: "Windows default output".into(),
+            duration: 0,
+            elapsed: 0,
+            from_queue: false,
+            live: true,
+        });
+    }
     if let Some(track) = &s.now_track {
         let duration = if track.secs > 0 {
             track.secs
@@ -606,6 +762,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             duration,
             elapsed: s.seek_preview.unwrap_or(s.playback.position),
             from_queue: true,
+            live: false,
         });
     }
     if s.playback.has_track() {
@@ -617,6 +774,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             duration,
             elapsed: s.seek_preview.unwrap_or(s.playback.position),
             from_queue: false,
+            live: false,
         });
     }
     None
@@ -630,7 +788,13 @@ pub fn status_line(s: &State) -> String {
             "No speaker connected".into()
         };
     };
-    if s.playback.is_playing() {
+    if s.desktop_enabled {
+        if s.playback.state == "PAUSED_PLAYBACK" {
+            format!("PC audio paused on {}", speaker.model)
+        } else {
+            format!("Streaming PC audio to {}", speaker.model)
+        }
+    } else if s.playback.is_playing() {
         format!("Playing on {}", speaker.model)
     } else if s.playback.state == "PAUSED_PLAYBACK" {
         format!("Paused on {}", speaker.model)
@@ -733,6 +897,23 @@ impl State {
         match kind {
             "library" => self.tab = Tab::Library,
             "queue" => self.tab = Tab::Queue,
+            "desktop" => {
+                self.tab = Tab::NowPlaying;
+                self.desktop_enabled = true;
+                self.queue.clear();
+                self.current = None;
+                self.now_track = None;
+                self.playback = Playback {
+                    state: "PLAYING".into(),
+                    title: "Desktop audio".into(),
+                    artist: "This PC".into(),
+                    album: "Windows default output".into(),
+                    position: 0,
+                    duration: 0,
+                    volume: 0.42,
+                    track_no: 0,
+                };
+            }
             "paused" => {
                 self.tab = Tab::NowPlaying;
                 self.playback.state = "PAUSED_PLAYBACK".into();

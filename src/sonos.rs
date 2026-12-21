@@ -335,6 +335,21 @@ pub fn play(speaker: &Speaker) -> Result<(), String> {
     Ok(())
 }
 
+/// Points the speaker at Rustonos's live PC-audio stream and starts it.
+pub fn play_stream(speaker: &Speaker, url: &str) -> Result<(), String> {
+    let metadata = didl_stream(url);
+    av(
+        speaker,
+        "SetAVTransportURI",
+        &format!(
+            "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
+            escape_xml(url),
+            escape_xml(&metadata)
+        ),
+    )?;
+    play(speaker)
+}
+
 pub fn pause(speaker: &Speaker) -> Result<(), String> {
     av(speaker, "Pause", "<InstanceID>0</InstanceID>")?;
     Ok(())
@@ -411,6 +426,18 @@ fn didl(track: &Track, url: &str) -> String {
         escape_xml(&track.artist),
         escape_xml(&track.artist),
         escape_xml(&track.album),
+        escape_xml(url),
+    )
+}
+
+fn didl_stream(url: &str) -> String {
+    format!(
+        "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">\
+         <item id=\"rustonos-desktop\" parentID=\"0\" restricted=\"1\">\
+         <dc:title>Desktop audio</dc:title><dc:creator>This PC</dc:creator><upnp:artist>This PC</upnp:artist><upnp:album>Windows default output</upnp:album>\
+         <upnp:class>object.item.audioItem.audioBroadcast</upnp:class>\
+         <res protocolInfo=\"http-get:*:audio/wav:*\">{}</res>\
+         </item></DIDL-Lite>",
         escape_xml(url),
     )
 }
@@ -503,6 +530,17 @@ mod tests {
         assert_eq!(artist, "A <B>");
         assert_eq!(album, "LP");
         assert!(xml.contains("duration=\"0:03:01\""));
+    }
+
+    #[test]
+    fn desktop_stream_metadata_is_a_live_broadcast() {
+        let xml = didl_stream("http://192.168.1.2:5555/stream.wav");
+        assert!(xml.contains("object.item.audioItem.audioBroadcast"));
+        assert!(xml.contains("http-get:*:audio/wav:*"));
+        let (title, artist, album) = parse_didl(&xml);
+        assert_eq!(title, "Desktop audio");
+        assert_eq!(artist, "This PC");
+        assert_eq!(album, "Windows default output");
     }
 
     #[test]

@@ -15,6 +15,9 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
   each track and drives playback over UPnP AVTransport and RenderingControl.
 - **Controls the speaker**: play/pause, previous/next, seek, volume, and the Sonos queue, with
   status refreshed once a second.
+- **Plays all PC sound on Sonos** (Windows): tick **Use Sonos for PC audio** at the bottom of the
+  sidebar and Rustonos captures the default Windows audio output and streams it live to the
+  selected speaker, without going through the library.
 - **Fits the desktop**: frameless window with integrated minimize, maximize and close controls
   (plus dragging, Aero Snap and Windows 11 Snap Layouts), dark and light themes that follow
   Windows, keyboard navigation, focus states, empty states, and a full-window drop target.
@@ -54,6 +57,10 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
 4. **Now playing** shows artwork derived from the track, the seek bar, transport buttons and
    volume. **Queue** shows every queued track; clicking one jumps to it. **Clear queue** stops the
    speaker and empties the queue.
+5. **To play the PC's own sound on Sonos** (Windows), tick the checkbox at the bottom of the
+   sidebar. Everything playing on the PC's default output device now streams to the selected
+   speaker; untick it to stop, or start a library track to return to normal playback. Switching
+   speakers keeps streaming to the new room.
 
 Shortcuts:
 
@@ -82,10 +89,17 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
 - **Status**: `GetTransportInfo`, `GetPositionInfo` and `GetVolume` are polled about once a second
   while idle between commands; polling pauses while a command is in flight so stale state cannot
   overwrite the UI.
+- **PC audio**: on Windows, WASAPI loopback captures the default playback device and converts it to
+  48 kHz stereo 16-bit PCM into a small live buffer. The media server serves it at `/stream.wav` as
+  an endless WAV stream, and the speaker is pointed at it with `SetAVTransportURI` and an
+  `audioBroadcast` DIDL item.
 
 ## Limits
 
-- Local files only: no Spotify, AirPlay, line-in, grouping, or Sonos cloud features.
+- Local files and this PC's system audio only: no Spotify, AirPlay, line-in, grouping, or Sonos
+  cloud features.
+- PC audio capture is Windows-only and follows the default playback device that was active when
+  it was enabled.
 - The PC running Rustonos must stay awake and on the same network as the speakers; a VPN or a
   guest-isolated Wi-Fi network will block discovery or streaming.
 - Format support depends on the speaker (Sonos does not play every WMA/AIFF variant).
@@ -107,7 +121,7 @@ cargo run -- --snap now.png --scene now --size 1180x760
 cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 ```
 
-Scenes: `now`, `paused`, `library`, `queue`, `empty`, `library-empty`, `search-empty`,
+Scenes: `now`, `paused`, `desktop`, `library`, `queue`, `empty`, `library-empty`, `search-empty`,
 `no-speakers`, `toast`, `importing`, `drop`. They use fixture data and do not touch the network.
 
 Source layout:
@@ -117,7 +131,8 @@ Source layout:
 | `src/main.rs` | Rune app spec, scenes, shortcuts wiring |
 | `src/model.rs` | `Speaker`, `Track`, `Playback`, `Tab`, helpers |
 | `src/library.rs` | Folder walking and tag reading with `lofty` |
-| `src/server.rs` | Embedded HTTP media server with Range/DLNA support |
+| `src/server.rs` | Embedded HTTP media server with Range/DLNA and live-stream support |
+| `src/desktop.rs` | Windows WASAPI loopback capture, live WAV buffer and stream reader |
 | `src/sonos.rs` | SSDP discovery, description parsing, SOAP calls, DIDL |
 | `src/app.rs` | State, background jobs, commands, 1 Hz polling |
 | `src/ui.rs` | Theme, icons and every screen |
