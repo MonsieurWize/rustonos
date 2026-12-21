@@ -1,0 +1,5 @@
+/target
+/dist
+/*.png
+shots/
+.taste-skill/

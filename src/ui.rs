@@ -1,0 +1,1788 @@
+//! The whole interface: one window, a sidebar of speakers and a main stage with three views.
+
+use std::borrow::Cow;
+
+use rune::{
+    Align, Color, Cursor, Cx, El, GridTrack, GrowthSpec, Key, LineCap, ScrollSpec, Shape,
+    TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
+};
+
+use crate::app::{self, Showing, State};
+use crate::model::{Tab, Track, clock, hash_str};
+
+// ---------------------------------------------------------------------------
+// Type scale
+// ---------------------------------------------------------------------------
+
+const BRAND: TextStyle = TextStyle::new(15.5, 650.0).tracking(-0.2);
+const DISPLAY: TextStyle = TextStyle::new(31.0, 630.0).tracking(-0.7).lh(37.0);
+const H2: TextStyle = TextStyle::new(22.0, 620.0).tracking(-0.35).lh(28.0);
+const H3: TextStyle = TextStyle::new(13.5, 560.0).tracking(-0.05).lh(18.0);
+const BODY: TextStyle = TextStyle::new(13.5, 420.0).lh(20.0);
+const ARTIST: TextStyle = TextStyle::new(15.0, 470.0).tracking(-0.05).lh(21.0);
+const META: TextStyle = TextStyle::new(12.0, 450.0).lh(16.0);
+const SMALL: TextStyle = TextStyle::new(11.0, 450.0).lh(15.5);
+const TINY: TextStyle = TextStyle::new(11.0, 450.0).lh(14.0);
+const OVERLINE: TextStyle = TextStyle::new(10.0, 680.0).tracking(1.35).lh(13.0);
+const ROW_TITLE: TextStyle = TextStyle::new(13.5, 520.0).tracking(-0.05).lh(18.0);
+const ROW_SUB: TextStyle = TextStyle::new(12.0, 430.0).lh(16.0);
+const TAB: TextStyle = TextStyle::new(12.5, 540.0).lh(16.0);
+const BUTTON: TextStyle = TextStyle::new(12.5, 580.0).tracking(-0.05).lh(16.0);
+const MONO: TextStyle = TextStyle::new(11.0, 500.0).mono().tracking(0.15);
+
+// ---------------------------------------------------------------------------
+// Palette: warm charcoal and paper with one amber signal colour
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: Color,
+    pub sidebar: Color,
+    pub surface: Color,
+    pub surface_2: Color,
+    pub border: Color,
+    pub hairline: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub faint: Color,
+    pub accent: Color,
+    pub accent_hover: Color,
+    pub accent_soft: Color,
+    pub on_accent: Color,
+    pub hover: Color,
+    pub press: Color,
+    pub danger: Color,
+    pub shadow: Color,
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        let accent = oklch(0.755, 0.155, 62.0);
+        Palette {
+            bg: oklch(0.158, 0.006, 65.0),
+            sidebar: oklch(0.136, 0.006, 65.0),
+            surface: oklch(0.205, 0.007, 65.0),
+            surface_2: oklch(0.25, 0.008, 65.0),
+            border: oklcha(1.0, 0.0, 0.0, 0.075),
+            hairline: oklcha(1.0, 0.0, 0.0, 0.055),
+            text: oklch(0.962, 0.004, 80.0),
+            muted: oklch(0.705, 0.009, 72.0),
+            faint: oklch(0.52, 0.008, 72.0),
+            accent,
+            accent_hover: oklch(0.80, 0.155, 66.0),
+            accent_soft: accent.alpha(0.13),
+            on_accent: oklch(0.17, 0.02, 60.0),
+            hover: oklcha(1.0, 0.0, 0.0, 0.045),
+            press: oklcha(1.0, 0.0, 0.0, 0.085),
+            danger: oklch(0.68, 0.185, 26.0),
+            shadow: oklcha(0.0, 0.0, 0.0, 0.46),
+        }
+    } else {
+        let accent = oklch(0.585, 0.168, 47.0);
+        Palette {
+            bg: oklch(0.966, 0.006, 78.0),
+            sidebar: oklch(0.936, 0.008, 78.0),
+            surface: oklch(1.0, 0.0, 0.0),
+            surface_2: oklch(0.912, 0.006, 78.0),
+            border: oklcha(0.2, 0.012, 65.0, 0.13),
+            hairline: oklcha(0.2, 0.012, 65.0, 0.085),
+            text: oklch(0.215, 0.009, 60.0),
+            muted: oklch(0.49, 0.012, 65.0),
+            faint: oklch(0.63, 0.01, 70.0),
+            accent,
+            accent_hover: oklch(0.545, 0.168, 47.0),
+            accent_soft: accent.alpha(0.10),
+            on_accent: oklch(0.99, 0.0, 0.0),
+            hover: oklcha(0.2, 0.012, 65.0, 0.055),
+            press: oklcha(0.2, 0.012, 65.0, 0.095),
+            danger: oklch(0.54, 0.185, 26.0),
+            shadow: oklcha(0.2, 0.02, 60.0, 0.16),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icons, drawn as vector shapes in the element's own box
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Icon {
+    Play,
+    Pause,
+    Prev,
+    Next,
+    Volume,
+    Plus,
+    Music,
+    Queue,
+    Search,
+    Speaker,
+    Drop,
+}
+
+fn icon(kind: Icon, size: f32, color: Color) -> El {
+    el().size(size, size)
+        .shape_with(move |[w, h], _| icon_shape(kind, w, h, color))
+}
+
+fn icon_shape(kind: Icon, w: f32, h: f32, c: Color) -> Shape {
+    let s = Shape::new();
+    let pts = |v: &[(f32, f32)]| v.iter().map(|&(x, y)| [x * w, y * h]).collect::<Vec<_>>();
+    match kind {
+        Icon::Play => s.fill(pts(&[(0.33, 0.17), (0.83, 0.5), (0.33, 0.83)]), c),
+        Icon::Pause => s
+            .rounded_rect([0.29 * w, 0.19 * h, 0.145 * w, 0.62 * h], 0.05 * w, c)
+            .rounded_rect([0.565 * w, 0.19 * h, 0.145 * w, 0.62 * h], 0.05 * w, c),
+        Icon::Prev => s
+            .rounded_rect([0.2 * w, 0.19 * h, 0.11 * w, 0.62 * h], 0.05 * w, c)
+            .fill(pts(&[(0.82, 0.17), (0.35, 0.5), (0.82, 0.83)]), c),
+        Icon::Next => s
+            .rounded_rect([0.69 * w, 0.19 * h, 0.11 * w, 0.62 * h], 0.05 * w, c)
+            .fill(pts(&[(0.18, 0.17), (0.65, 0.5), (0.18, 0.83)]), c),
+        Icon::Volume => {
+            let body = pts(&[
+                (0.1, 0.38),
+                (0.28, 0.38),
+                (0.5, 0.17),
+                (0.5, 0.83),
+                (0.28, 0.62),
+                (0.1, 0.62),
+            ]);
+            let s = s.fill(body, c);
+            arc(s, 0.52 * w, 0.5 * h, 0.2 * w, -0.62, 0.62, 0.085 * w, c)
+        }
+        Icon::Plus => s
+            .rounded_rect([0.44 * w, 0.19 * h, 0.12 * w, 0.62 * h], 0.05 * w, c)
+            .rounded_rect([0.19 * w, 0.44 * h, 0.62 * w, 0.12 * h], 0.05 * w, c),
+        Icon::Music => {
+            let head = circle_pts(0.37 * w, 0.73 * h, 0.16 * w, 0.12 * h, 16);
+            s.fill(head, c)
+                .line(
+                    [0.51 * w, 0.73 * h],
+                    [0.51 * w, 0.2 * h],
+                    0.09 * w,
+                    LineCap::Round,
+                    c,
+                )
+                .line(
+                    [0.51 * w, 0.2 * h],
+                    [0.8 * w, 0.31 * h],
+                    0.09 * w,
+                    LineCap::Round,
+                    c,
+                )
+        }
+        Icon::Queue => s
+            .line(
+                [0.18 * w, 0.28 * h],
+                [0.82 * w, 0.28 * h],
+                0.1 * w,
+                LineCap::Round,
+                c,
+            )
+            .line(
+                [0.18 * w, 0.5 * h],
+                [0.82 * w, 0.5 * h],
+                0.1 * w,
+                LineCap::Round,
+                c,
+            )
+            .line(
+                [0.18 * w, 0.72 * h],
+                [0.6 * w, 0.72 * h],
+                0.1 * w,
+                LineCap::Round,
+                c,
+            ),
+        Icon::Search => {
+            let r = 0.25 * w.min(h);
+            let mut pts = Vec::new();
+            for i in 0..=20 {
+                let a = i as f32 / 20.0 * std::f32::consts::TAU;
+                pts.push([0.42 * w + r * a.cos(), 0.42 * h + r * a.sin()]);
+            }
+            s.stroke(pts, 0.1 * w, c).line(
+                [0.62 * w, 0.62 * h],
+                [0.83 * w, 0.83 * h],
+                0.11 * w,
+                LineCap::Round,
+                c,
+            )
+        }
+        Icon::Speaker => s
+            .stroke(
+                rounded_rect_pts(0.2 * w, 0.08 * h, 0.6 * w, 0.84 * h, 0.15 * w.min(h)),
+                0.085 * w.min(h),
+                c,
+            )
+            .stroke(
+                circle_outline(0.5 * w, 0.34 * h, 0.075 * w.min(h), 20),
+                0.07 * w.min(h),
+                c,
+            )
+            .stroke(
+                circle_outline(0.5 * w, 0.64 * h, 0.16 * w.min(h), 24),
+                0.085 * w.min(h),
+                c,
+            ),
+        Icon::Drop => s
+            .line(
+                [0.5 * w, 0.16 * h],
+                [0.5 * w, 0.6 * h],
+                0.1 * w,
+                LineCap::Round,
+                c,
+            )
+            .line(
+                [0.5 * w, 0.62 * h],
+                [0.3 * w, 0.42 * h],
+                0.1 * w,
+                LineCap::Round,
+                c,
+            )
+            .line(
+                [0.5 * w, 0.62 * h],
+                [0.7 * w, 0.42 * h],
+                0.1 * w,
+                LineCap::Round,
+                c,
+            )
+            .line(
+                [0.2 * w, 0.86 * h],
+                [0.8 * w, 0.86 * h],
+                0.1 * w,
+                LineCap::Round,
+                c,
+            ),
+    }
+}
+
+fn arc(mut s: Shape, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, width: f32, c: Color) -> Shape {
+    let n = 12;
+    let mut prev: Option<[f32; 2]> = None;
+    for i in 0..=n {
+        let a = a0 + (a1 - a0) * i as f32 / n as f32;
+        let p = [cx + r * a.cos(), cy + r * a.sin()];
+        if let Some(q) = prev {
+            s = s.line(q, p, width, LineCap::Round, c);
+        }
+        prev = Some(p);
+    }
+    s
+}
+
+fn circle_pts(cx: f32, cy: f32, rx: f32, ry: f32, n: usize) -> Vec<[f32; 2]> {
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            [cx + rx * a.cos(), cy + ry * a.sin()]
+        })
+        .collect()
+}
+
+fn rounded_rect_pts(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<[f32; 2]> {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let step = 5;
+    let mut pts = Vec::with_capacity(4 * (step + 1) + 1);
+    // Corners clockwise from top-left: (centre, start angle).
+    let corners = [
+        (x + r, y + r, std::f32::consts::PI),
+        (x + w - r, y + r, -std::f32::consts::FRAC_PI_2),
+        (x + w - r, y + h - r, 0.0),
+        (x + r, y + h - r, std::f32::consts::FRAC_PI_2),
+    ];
+    for (cx, cy, a0) in corners {
+        for i in 0..=step {
+            let a = a0 + std::f32::consts::FRAC_PI_2 * i as f32 / step as f32;
+            pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+    }
+    pts.push(pts[0]);
+    pts
+}
+
+fn circle_outline(cx: f32, cy: f32, r: f32, n: usize) -> Vec<[f32; 2]> {
+    let mut pts = Vec::new();
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+    }
+    pts
+}
+
+// ---------------------------------------------------------------------------
+// Root
+// ---------------------------------------------------------------------------
+
+/// `RUSTONOS_THEME=dark|light` overrides the OS appearance.
+fn system_dark(cx: &Cx<State>) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| {
+            match std::env::var("RUSTONOS_THEME")
+                .ok()?
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "dark" => Some(true),
+                "light" => Some(false),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| cx.system_dark())
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = palette(system_dark(cx));
+    let root = row()
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(sidebar(s, &p))
+        .child(main(s, cx, &p))
+        .on_drop_files(|s: &mut State, files, _tx| {
+            s.drop_hover = false;
+            app::import_paths(s, files.to_vec());
+        })
+        .on_drop_hover(|s: &mut State, over, _tx| {
+            s.drop_hover = over;
+        });
+    if s.drop_hover {
+        root.child(drop_overlay(&p))
+    } else {
+        root
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
+fn sidebar(s: &State, p: &Palette) -> El {
+    let brand = row()
+        .w_full()
+        .px(20.0)
+        .pt(22.0)
+        .pb(18.0)
+        .gap(10.0)
+        .items_center()
+        .child(logo(p))
+        .child(
+            col()
+                .gap(0.0)
+                .child(text("Rustonos").font(BRAND).color(p.text))
+                .child(text("Sonos for Windows").font(TINY).color(p.faint)),
+        );
+
+    let section = row()
+        .w_full()
+        .px(20.0)
+        .pt(8.0)
+        .pb(8.0)
+        .items_center()
+        .child(text("SPEAKERS").font(OVERLINE).color(p.faint).grow(1.0))
+        .child(
+            ghost_button("rescan", "Rescan", p)
+                .h(26.0)
+                .px(8.0)
+                .on_press(|s: &mut State, tx: &mut Tx| app::scan_again(s, tx)),
+        );
+
+    let mut list = col().w_full().px(12.0).gap(2.0);
+    if s.speakers.is_empty() {
+        if s.scanning {
+            list = list.child(
+                row()
+                    .w_full()
+                    .h(44.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .items_center()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(p.accent))
+                    .child(text("Looking for speakers…").font(META).color(p.muted)),
+            );
+        } else {
+            list = list.child(
+                col()
+                    .w_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .child(
+                        text("No Sonos speakers found. Check that this PC and the speaker are on the same Wi-Fi.")
+                            .font(SMALL)
+                            .color(p.muted)
+                            .wrap(),
+                    )
+                    .child(
+                        secondary_button("scan-sidebar", "Search again", p)
+                            .on_press(|s: &mut State, tx: &mut Tx| app::scan_again(s, tx)),
+                    ),
+            );
+        }
+    } else {
+        for (i, speaker) in s.speakers.iter().enumerate() {
+            let active = s.active == Some(i);
+            let playing = active && s.playback.is_playing();
+            let initial = speaker
+                .room
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .and_then(|c| c.to_uppercase().next())
+                .unwrap_or('S');
+            let avatar = el()
+                .size(30.0, 30.0)
+                .radius(9.0)
+                .center()
+                .fill(if active { p.accent } else { p.surface_2 })
+                .border(1.0, if active { Color::TRANSPARENT } else { p.border })
+                .child(
+                    text(initial.to_string())
+                        .font(TextStyle::new(12.5, 650.0))
+                        .color(if active { p.on_accent } else { p.muted }),
+                );
+            let tail = if playing {
+                eq_bars(3.0, p.accent, p)
+            } else {
+                el().size(6.0, 6.0).radius(3.0).fill(if active {
+                    p.accent
+                } else {
+                    p.faint.alpha(0.5)
+                })
+            };
+            let row_el = row()
+                .key(format!("speaker-{i}"))
+                .role("button")
+                .label(format!("{} {}", speaker.room, speaker.model))
+                .a11y_selected(active)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(46.0)
+                .px(8.0)
+                .gap(10.0)
+                .items_center()
+                .radius(10.0)
+                .fill(if active {
+                    p.surface
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, if active { p.border } else { Color::TRANSPARENT })
+                .hover_fill(if active { p.surface } else { p.hover })
+                .press_fill(p.press)
+                .on_press(move |s: &mut State, tx: &mut Tx| app::select_speaker(s, i, tx))
+                .child(avatar)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(text(speaker.room.clone()).font(H3).color(p.text).truncate())
+                        .child(
+                            text(speaker.model.clone())
+                                .font(TINY)
+                                .color(p.faint)
+                                .truncate(),
+                        ),
+                )
+                .child(tail);
+            list = list.child(row_el);
+        }
+    }
+
+    let card = source_card(s, p);
+
+    col()
+        .key("sidebar")
+        .w(240.0)
+        .h_full()
+        .fill(p.sidebar)
+        .border(1.0, p.hairline)
+        .child(brand)
+        .child(section)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .pb(12.0)
+                .child(list),
+        )
+        .child(col().w_full().padding(14.0).child(card))
+}
+
+fn logo(p: &Palette) -> El {
+    row()
+        .size(30.0, 30.0)
+        .radius(9.0)
+        .gradient(p.accent, oklch(0.62, 0.17, 38.0))
+        .center()
+        .items_center()
+        .gap(2.0)
+        .child(el().w(3.0).h(9.0).radius(1.5).fill(p.on_accent))
+        .child(el().w(3.0).h(15.0).radius(1.5).fill(p.on_accent))
+        .child(el().w(3.0).h(11.0).radius(1.5).fill(p.on_accent))
+}
+
+fn source_card(s: &State, p: &Palette) -> El {
+    let (ok, value, caption) = match (&s.server, &s.server_error) {
+        (Some(server), _) => (
+            true,
+            format!("{}:{}", server.base_url().trim_start_matches("http://"), ""),
+            "Sonos streams audio from this PC while Rustonos is open.",
+        ),
+        (None, Some(err)) => (
+            false,
+            format!("Server error: {}", app::short_error(err)),
+            "Sonos cannot reach your music without this server.",
+        ),
+        (None, None) => (
+            false,
+            "Starting…".to_string(),
+            "Sonos streams the files from this PC.",
+        ),
+    };
+    let value = value.trim_end_matches(':').to_string();
+    col()
+        .w_full()
+        .gap(6.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(p.surface)
+        .border(1.0, p.hairline)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(if ok { p.accent } else { p.danger }),
+                )
+                .child(text("SERVING FROM THIS PC").font(OVERLINE).color(p.faint)),
+        )
+        .child(text(value).font(MONO).color(p.text).truncate())
+        .child(text(caption).font(SMALL).color(p.muted).wrap())
+}
+
+// ---------------------------------------------------------------------------
+// Main stage
+// ---------------------------------------------------------------------------
+
+fn main(s: &State, cx: &mut Cx<State>, p: &Palette) -> El {
+    let mut stage = col()
+        .key("main")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .fill(p.bg)
+        .child(header(s, p))
+        .child(el().h(1.0).w_full().fill(p.hairline))
+        .child(match s.tab {
+            Tab::NowPlaying => now_playing(s, p),
+            Tab::Library => library(s, p),
+            Tab::Queue => queue(s, p),
+        });
+    if let Some((message, _)) = &s.toast {
+        stage = stage.child(toast_bar(message, p));
+    }
+    let _ = cx;
+    stage
+}
+
+fn header(s: &State, p: &Palette) -> El {
+    let room = s
+        .active_speaker()
+        .map(|sp| sp.room.clone())
+        .unwrap_or_else(|| "Rustonos".to_string());
+    let line = app::status_line(s);
+    let dot_color = if s.active.is_none() {
+        p.faint
+    } else if s.playback.is_playing() {
+        p.accent
+    } else {
+        p.muted
+    };
+    row()
+        .key("header")
+        .w_full()
+        .h(72.0)
+        .px(28.0)
+        .gap(16.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text(room).font(H2).color(p.text).truncate())
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                        .child(text(line).font(META).color(p.muted).truncate()),
+                ),
+        )
+        .child(tabs(s, p))
+}
+
+fn tabs(s: &State, p: &Palette) -> El {
+    let entries = [
+        (Tab::NowPlaying, "Now playing", "tab-now"),
+        (Tab::Library, "Library", "tab-library"),
+        (Tab::Queue, "Queue", "tab-queue"),
+    ];
+    let mut bar = row()
+        .key("tabs")
+        .role("tablist")
+        .label("Views")
+        .gap(2.0)
+        .padding(3.0)
+        .radius(11.0)
+        .fill(p.surface)
+        .border(1.0, p.hairline);
+    for (tab, label, key) in entries {
+        let active = s.tab == tab;
+        bar = bar.child(
+            el().key(key)
+                .role("tab")
+                .label(label)
+                .a11y_selected(active)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(31.0)
+                .px(12.0)
+                .center()
+                .radius(8.0)
+                .fill(if active {
+                    p.surface_2
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if active { p.surface_2 } else { p.hover })
+                .press_fill(p.press)
+                .on_press(move |s: &mut State| s.tab = tab)
+                .child(
+                    text(label)
+                        .font(TAB)
+                        .color(if active { p.text } else { p.muted }),
+                ),
+        );
+    }
+    bar
+}
+
+fn toast_bar(message: &str, p: &Palette) -> El {
+    row()
+        .w_full()
+        .px(28.0)
+        .h(38.0)
+        .gap(8.0)
+        .items_center()
+        .fill(p.surface)
+        .border(1.0, p.hairline)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent))
+        .child(
+            text(message)
+                .font(META)
+                .color(p.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            ghost_button("toast-close", "Dismiss", p)
+                .h(26.0)
+                .px(8.0)
+                .on_press(|s: &mut State| s.toast = None),
+        )
+}
+
+fn drop_overlay(p: &Palette) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(p.bg.alpha(0.9))
+        .child(
+            col()
+                .padding(36.0)
+                .radius(22.0)
+                .fill(p.surface)
+                .border(1.5, p.accent)
+                .border_dash(8.0, 6.0)
+                .center()
+                .gap(8.0)
+                .child(icon(Icon::Drop, 34.0, p.accent))
+                .child(text("Drop music to add it").font(H2).color(p.text))
+                .child(
+                    text("Audio files and folders are scanned and added to your library.")
+                        .font(META)
+                        .color(p.muted)
+                        .align(Align::Center)
+                        .wrap()
+                        .max_w(360.0),
+                ),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Now Playing
+// ---------------------------------------------------------------------------
+
+fn now_playing(s: &State, p: &Palette) -> El {
+    if s.active_speaker().is_none() {
+        let action = if s.scanning {
+            secondary_button("empty-scanning", "Searching…", p)
+        } else {
+            primary_button("empty-scan", "Search for speakers", Some(Icon::Search), p)
+                .on_press(|s: &mut State, tx: &mut Tx| app::scan_again(s, tx))
+        };
+        return empty_screen(
+            p,
+            Icon::Speaker,
+            "No speaker selected",
+            "Turn on your Sonos, keep this PC on the same Wi-Fi, then search again. Speakers appear here as soon as they answer.",
+            vec![action],
+        );
+    }
+    match app::now_showing(s) {
+        Some(showing) => now_screen(s, &showing, p),
+        None => empty_screen(
+            p,
+            Icon::Music,
+            "Nothing playing",
+            "Pick a track from your library and it starts on your Sonos. You can also drop audio files anywhere in this window.",
+            vec![
+                primary_button("empty-library", "Open library", Some(Icon::Music), p)
+                    .on_press(|s: &mut State| s.tab = Tab::Library),
+                secondary_button("empty-add", "Add music", p).on_press(app::add_music_dialog),
+            ],
+        ),
+    }
+}
+
+fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
+    let playing = s.playback.is_playing();
+    let duration = showing.duration;
+    let elapsed = showing.elapsed.min(duration.max(0));
+
+    let meta = col()
+        .gap(3.0)
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(if playing {
+                    eq_bars(4.0, p.accent, p)
+                } else {
+                    el().w(14.0)
+                })
+                .child(text("NOW PLAYING").font(OVERLINE).color(p.faint)),
+        )
+        .child(
+            text(showing.title.clone())
+                .font(DISPLAY)
+                .color(p.text)
+                .wrap()
+                .max_w(520.0),
+        )
+        .child(
+            text(if showing.artist.is_empty() {
+                "Unknown artist".to_string()
+            } else {
+                showing.artist.clone()
+            })
+            .font(ARTIST)
+            .color(p.muted)
+            .truncate(),
+        )
+        .child(
+            text(if showing.album.is_empty() {
+                "Unknown album".to_string()
+            } else {
+                showing.album.clone()
+            })
+            .font(TINY)
+            .color(p.faint)
+            .truncate(),
+        );
+
+    let controls = col()
+        .gap(14.0)
+        .pt(20.0)
+        .child(progress_block(s, duration, elapsed, p))
+        .child(transport_row(s, playing, p))
+        .child(volume_row(s, p));
+
+    let info = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(0.0)
+        .child(meta)
+        .child(controls);
+
+    let source = if showing.from_queue && !s.queue.is_empty() {
+        queue_strip(s, p)
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(text("SOURCE").font(OVERLINE).color(p.faint))
+            .child(
+                text("Started from another Sonos app. Transport and volume still work here.")
+                    .font(SMALL)
+                    .color(p.muted)
+                    .truncate(),
+            )
+    };
+
+    col()
+        .key("now-playing")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .min_h_frac(1.0)
+                .justify_center()
+                .px(36.0)
+                .pt(24.0)
+                .pb(24.0)
+                .gap(30.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(40.0)
+                        .items_center()
+                        .child(artwork(showing, p))
+                        .child(info),
+                )
+                .child(source),
+        )
+}
+
+fn artwork(showing: &Showing, p: &Palette) -> El {
+    let seed = hash_str(&format!(
+        "{}|{}|{}",
+        showing.album, showing.artist, showing.title
+    ));
+    let hue = 18.0 + (seed % 360) as f32;
+    let top = oklch(0.66, 0.15, hue);
+    let bottom = oklch(0.34, 0.105, hue + 42.0);
+    let letter = showing
+        .album
+        .chars()
+        .chain(showing.title.chars())
+        .find(|c| c.is_alphanumeric())
+        .and_then(|c| c.to_uppercase().next())
+        .unwrap_or('R');
+    let _ = p;
+
+    let label = col()
+        .size(108.0, 108.0)
+        .radius(54.0)
+        .center()
+        .fill(Color::WHITE.alpha(0.17))
+        .border(1.0, Color::WHITE.alpha(0.28))
+        .child(
+            text(letter.to_string())
+                .font(TextStyle::new(44.0, 650.0).tracking(-0.5))
+                .color(Color::WHITE.alpha(0.94)),
+        );
+
+    let disc = col()
+        .size(240.0, 240.0)
+        .radius(120.0)
+        .center()
+        .border(1.0, Color::WHITE.alpha(0.18))
+        .child(label);
+
+    el().key("artwork")
+        .size(284.0, 284.0)
+        .radius(24.0)
+        .gradient(top, bottom)
+        .shadow(20.0, 38.0, p.shadow)
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(24.0)
+                .radial_gradient(
+                    [0.24, 0.14],
+                    250.0,
+                    &[(0.0, Color::WHITE.alpha(0.25)), (1.0, Color::TRANSPARENT)],
+                ),
+        )
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(24.0)
+                .border(1.0, Color::WHITE.alpha(0.14)),
+        )
+        .child(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .child(disc),
+        )
+}
+
+fn progress_block(_s: &State, duration: u32, elapsed: u32, p: &Palette) -> El {
+    let frac = if duration > 0 {
+        (elapsed as f32 / duration as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lead = frac * 2.0;
+    let trail = (1.0 - frac).max(0.0) * 2.0;
+    let bar = el()
+        .key("progress")
+        .role("slider")
+        .label("Seek")
+        .range_value(frac as f64, 0.0, 1.0)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(20.0)
+        .grid_columns(&[GridTrack::new(0.0, lead), GridTrack::new(0.0, trail)])
+        .child(
+            el().grid_place(0, 2, 0, 1)
+                .h(4.0)
+                .mt(8.0)
+                .radius(2.0)
+                .fill(p.surface_2),
+        )
+        .child(
+            el().grid_place(0, 1, 0, 1)
+                .h(4.0)
+                .mt(8.0)
+                .radius(2.0)
+                .fill(if duration > 0 { p.accent } else { p.surface_2 }),
+        )
+        .on_drag(|s: &mut State, d, _tx| {
+            let duration = app::current_duration(s);
+            if duration == 0 {
+                return;
+            }
+            let frac = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            s.seek_preview = Some((frac * duration as f32) as u32);
+            s.playback.position = s.seek_preview.unwrap_or(0);
+            if d.phase == rune::Phase::Up {
+                let target = s.seek_preview.unwrap_or(0);
+                app::seek_to(s, target);
+            }
+        })
+        .on_key(
+            |s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx| match ev.key {
+                Key::Left => {
+                    app::nudge_seek(s, -5);
+                    true
+                }
+                Key::Right => {
+                    app::nudge_seek(s, 5);
+                    true
+                }
+                _ => false,
+            },
+        );
+
+    col().w_full().gap(2.0).child(bar).child(
+        row()
+            .w_full()
+            .justify_between()
+            .child(text(clock(elapsed)).font(MONO).color(p.muted))
+            .child(
+                text(if duration > 0 {
+                    clock(duration)
+                } else {
+                    "--:--".into()
+                })
+                .font(MONO)
+                .color(p.faint),
+            ),
+    )
+}
+
+fn transport_row(s: &State, playing: bool, p: &Palette) -> El {
+    row()
+        .w_full()
+        .gap(14.0)
+        .items_center()
+        .child(
+            round_button("prev", Icon::Prev, 44.0, false, p)
+                .label("Previous track")
+                .on_press(|s: &mut State| app::previous_track(s)),
+        )
+        .child(
+            el().key("play-pause")
+                .role("button")
+                .label(if playing { "Pause" } else { "Play" })
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(56.0, 56.0)
+                .radius(28.0)
+                .center()
+                .fill(p.accent)
+                .hover_fill(p.accent_hover)
+                .press_fill(p.accent_hover)
+                .hover_scale(1.03)
+                .press_scale(0.96)
+                .shadow(4.0, 14.0, p.shadow)
+                .on_press(|s: &mut State| app::toggle_play(s))
+                .child(icon(
+                    if playing { Icon::Pause } else { Icon::Play },
+                    22.0,
+                    p.on_accent,
+                )),
+        )
+        .child(
+            round_button("next", Icon::Next, 44.0, false, p)
+                .label("Next track")
+                .on_press(|s: &mut State| app::next_track(s)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(format!(
+                "Track {} of {}",
+                s.current.map(|i| i + 1).unwrap_or(0).max(1),
+                s.queue.len().max(1)
+            ))
+            .font(MONO)
+            .color(p.faint),
+        )
+}
+
+fn round_button(key: &str, kind: Icon, size: f32, accent: bool, p: &Palette) -> El {
+    el().key(key)
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(if accent { p.accent } else { Color::TRANSPARENT })
+        .hover_fill(if accent { p.accent_hover } else { p.hover })
+        .press_fill(if accent { p.accent_hover } else { p.press })
+        .child(icon(
+            kind,
+            size * 0.42,
+            if accent { p.on_accent } else { p.text },
+        ))
+}
+
+fn volume_row(s: &State, p: &Palette) -> El {
+    let frac = s.volume.clamp(0.0, 1.0);
+    let lead = frac * 2.0;
+    let trail = (1.0 - frac).max(0.0) * 2.0;
+    let slider = el()
+        .key("volume")
+        .role("slider")
+        .label("Volume")
+        .range_value(frac as f64, 0.0, 1.0)
+        .range_step(0.05)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .shrink()
+        .min_w(80.0)
+        .h(28.0)
+        .grid_columns(&[
+            GridTrack::new(0.0, lead),
+            GridTrack::fixed(14.0),
+            GridTrack::new(0.0, trail),
+        ])
+        .child(
+            el().grid_place(0, 3, 0, 1)
+                .h(4.0)
+                .mt(12.0)
+                .radius(2.0)
+                .fill(p.surface_2),
+        )
+        .child(
+            el().grid_place(0, 2, 0, 1)
+                .h(4.0)
+                .mt(12.0)
+                .radius(2.0)
+                .fill(p.accent),
+        )
+        .child(
+            el().grid_place(1, 1, 0, 1)
+                .size(14.0, 14.0)
+                .mt(7.0)
+                .radius(7.0)
+                .fill(p.text)
+                .shadow(1.0, 6.0, p.shadow),
+        )
+        .on_drag(|s: &mut State, d, _tx| {
+            let frac = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            app::drag_volume(s, frac);
+            if d.phase == rune::Phase::Up {
+                app::commit_volume(s);
+            }
+        })
+        .on_key(
+            |s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx| match ev.key {
+                Key::Left => {
+                    app::nudge_volume(s, -0.05);
+                    true
+                }
+                Key::Right => {
+                    app::nudge_volume(s, 0.05);
+                    true
+                }
+                _ => false,
+            },
+        );
+
+    row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(icon(Icon::Volume, 17.0, p.muted))
+        .child(slider)
+        .child(
+            text(format!("{:>3}%", (frac * 100.0).round() as u32))
+                .font(MONO)
+                .color(p.muted)
+                .w(38.0)
+                .align(Align::End),
+        )
+}
+
+fn queue_strip(s: &State, p: &Palette) -> El {
+    let total = s.queue.len();
+    let current = s.current.map(|i| i + 1).unwrap_or(0);
+    row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .pt(4.0)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("PLAYING FROM QUEUE").font(OVERLINE).color(p.faint))
+                .child(
+                    text(format!("Track {current} of {total}"))
+                        .font(META)
+                        .color(p.muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            secondary_button("open-queue", "Open queue", p)
+                .h(34.0)
+                .on_press(|s: &mut State| s.tab = Tab::Queue),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Library
+// ---------------------------------------------------------------------------
+
+fn library(s: &State, p: &Palette) -> El {
+    let total = s.library.len();
+    let shown = s.visible.len();
+    let summary = if s.library_loading {
+        "Scanning your Music folder…".to_string()
+    } else if total == 0 {
+        "Nothing here yet".to_string()
+    } else if shown == total {
+        format!(
+            "{total} {} · Music folder",
+            if total == 1 { "track" } else { "tracks" }
+        )
+    } else {
+        format!("{shown} of {total} tracks")
+    };
+
+    let search = text_input(&s.query, BODY)
+        .key("search")
+        .label("Search library")
+        .placeholder("Search music", p.faint)
+        .color(p.text)
+        .w(250.0)
+        .h(38.0)
+        .px(12.0)
+        .py(9.0)
+        .radius(10.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .on_edit(|s: &mut State| {
+            s.rebuild_visible();
+            &mut s.query
+        });
+
+    let toolbar = row()
+        .w_full()
+        .px(32.0)
+        .pt(24.0)
+        .pb(16.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Library").font(H2).color(p.text))
+                .child(text(summary).font(META).color(p.muted).truncate()),
+        )
+        .child(search)
+        .child(
+            primary_button(
+                "add-music",
+                if s.importing {
+                    "Adding…"
+                } else {
+                    "Add music"
+                },
+                Some(Icon::Plus),
+                p,
+            )
+            .on_press(app::add_music_dialog),
+        );
+
+    let body = if total == 0 && s.library_loading {
+        empty_screen(
+            p,
+            Icon::Search,
+            "Scanning your music",
+            "Looking through your Music folder for MP3, FLAC, M4A, WAV and other audio files.",
+            vec![],
+        )
+    } else if total == 0 {
+        empty_screen(
+            p,
+            Icon::Music,
+            "Your library is empty",
+            "Add audio files from anywhere on this PC, or drop them straight onto this window. Sonos will play them through Rustonos.",
+            vec![
+                primary_button("library-add", "Add music", Some(Icon::Plus), p)
+                    .on_press(app::add_music_dialog),
+            ],
+        )
+    } else if shown == 0 {
+        empty_screen(
+            p,
+            Icon::Search,
+            "No tracks match",
+            "Try a different title, artist or album.",
+            vec![
+                secondary_button("clear-search", "Clear search", p).on_press(|s: &mut State| {
+                    s.query.text.clear();
+                    s.rebuild_visible();
+                }),
+            ],
+        )
+    } else {
+        let palette = *p;
+        col()
+            .key("library-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(list_head(&["#", "", "TITLE", "ALBUM", "TIME", ""], p))
+            .child(el().h(1.0).w_full().fill(p.hairline))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        col()
+                            .w_full()
+                            .px(16.0)
+                            .pt(8.0)
+                            .pb(20.0)
+                            .gap(2.0)
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                s.visible.len(),
+                                56.0,
+                                |s: &State, i| {
+                                    Cow::Borrowed(
+                                        s.visible_keys.get(i).map(String::as_str).unwrap_or(""),
+                                    )
+                                },
+                                move |s: &State, i| library_row(s, &palette, i),
+                            ),
+                    ),
+            )
+    };
+
+    col()
+        .key("library")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(toolbar)
+        .child(body)
+}
+
+fn list_head(labels: &[&str; 6], p: &Palette) -> El {
+    row()
+        .w_full()
+        .h(30.0)
+        .px(28.0)
+        .gap(12.0)
+        .items_center()
+        .child(text(labels[0]).font(OVERLINE).color(p.faint).w(24.0))
+        .child(el().w(36.0))
+        .child(text(labels[2]).font(OVERLINE).color(p.faint).grow(1.0))
+        .child(text(labels[3]).font(OVERLINE).color(p.faint).w(180.0))
+        .child(
+            text(labels[4])
+                .font(OVERLINE)
+                .color(p.faint)
+                .w(52.0)
+                .align(Align::End),
+        )
+        .child(el().w(30.0))
+}
+
+fn library_row(s: &State, p: &Palette, visible_index: usize) -> El {
+    let Some(&library_index) = s.visible.get(visible_index) else {
+        return row().h(56.0);
+    };
+    let Some(track) = s.library.get(library_index) else {
+        return row().h(56.0);
+    };
+    let is_current = s.current.is_some()
+        && s.queue.get(s.current.unwrap()).map(|t| t.id) == Some(track.id)
+        && s.now_track.as_ref().map(|t| t.id) == Some(track.id);
+    let playing = is_current && s.playback.is_playing();
+    let palette = *p;
+    row()
+        .key(format!("lib-row-{}", track.id))
+        .role("button")
+        .label(format!("Play {} by {}", track.title, track.artist))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(56.0)
+        .px(12.0)
+        .gap(12.0)
+        .items_center()
+        .radius(10.0)
+        .fill(if is_current {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if is_current { p.accent_soft } else { p.hover })
+        .press_fill(p.press)
+        .on_press(move |s: &mut State| app::play_from_library(s, library_index))
+        .child(el().w(24.0).center().child(if playing {
+            eq_bars(3.0, p.accent, &palette)
+        } else {
+            text(format!("{}", visible_index + 1))
+                .font(MONO)
+                .color(p.faint)
+        }))
+        .child(tiny_art(track, &palette))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(track.title.clone())
+                        .font(ROW_TITLE)
+                        .color(if is_current { p.accent } else { p.text })
+                        .truncate(),
+                )
+                .child(
+                    text(if track.artist.is_empty() {
+                        "Unknown artist".into()
+                    } else {
+                        track.artist.clone()
+                    })
+                    .font(ROW_SUB)
+                    .color(p.muted)
+                    .truncate(),
+                ),
+        )
+        .child(
+            text(if track.album.is_empty() {
+                "—".into()
+            } else {
+                track.album.clone()
+            })
+            .font(ROW_SUB)
+            .color(p.faint)
+            .w(180.0)
+            .truncate(),
+        )
+        .child(
+            text(track.clock())
+                .font(MONO)
+                .color(p.muted)
+                .w(52.0)
+                .align(Align::End),
+        )
+        .child(
+            el().size(30.0, 30.0)
+                .radius(15.0)
+                .center()
+                .fill(if is_current { p.accent } else { p.surface_2 })
+                .child(icon(
+                    if playing { Icon::Pause } else { Icon::Play },
+                    11.0,
+                    if is_current { p.on_accent } else { p.muted },
+                )),
+        )
+}
+
+fn tiny_art(track: &Track, p: &Palette) -> El {
+    let seed = hash_str(&format!("{}|{}|{}", track.album, track.artist, track.title));
+    let hue = 18.0 + (seed % 360) as f32;
+    let letter = track
+        .album
+        .chars()
+        .chain(track.title.chars())
+        .find(|c| c.is_alphanumeric())
+        .and_then(|c| c.to_uppercase().next())
+        .unwrap_or('R');
+    let _ = p;
+    el().size(36.0, 36.0)
+        .radius(9.0)
+        .gradient(oklch(0.66, 0.14, hue), oklch(0.38, 0.10, hue + 42.0))
+        .center()
+        .child(
+            text(letter.to_string())
+                .font(TextStyle::new(14.0, 650.0))
+                .color(Color::WHITE.alpha(0.9)),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Queue
+// ---------------------------------------------------------------------------
+
+fn queue(s: &State, p: &Palette) -> El {
+    let total = s.queue.len();
+    let summary = match s.current {
+        Some(i) if i < total => format!("Playing track {} of {total}", i + 1),
+        _ if total == 0 => "Nothing queued".to_string(),
+        _ => format!("{total} {}", if total == 1 { "track" } else { "tracks" }),
+    };
+    let header = row()
+        .w_full()
+        .px(32.0)
+        .pt(24.0)
+        .pb(16.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Queue").font(H2).color(p.text))
+                .child(text(summary).font(META).color(p.muted).truncate()),
+        )
+        .child(
+            secondary_button("clear-queue", "Clear queue", p)
+                .on_press(|s: &mut State| app::clear_queue(s)),
+        );
+
+    let body = if total == 0 {
+        empty_screen(
+            p,
+            Icon::Queue,
+            "The queue is empty",
+            "Play any track from the library: the tracks you see become the queue on your Sonos, and next and previous follow it.",
+            vec![
+                primary_button("queue-library", "Open library", Some(Icon::Music), p)
+                    .on_press(|s: &mut State| s.tab = Tab::Library),
+            ],
+        )
+    } else {
+        let palette = *p;
+        col()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(list_head(&["#", "", "TITLE", "ALBUM", "TIME", ""], p))
+            .child(el().h(1.0).w_full().fill(p.hairline))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        col()
+                            .w_full()
+                            .px(16.0)
+                            .pt(8.0)
+                            .pb(20.0)
+                            .gap(2.0)
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                s.queue.len(),
+                                56.0,
+                                |s: &State, i| {
+                                    format!(
+                                        "q-{}",
+                                        s.queue.get(i).map(|t| t.id).unwrap_or_default()
+                                    )
+                                    .into()
+                                },
+                                move |s: &State, i| queue_row(s, &palette, i),
+                            ),
+                    ),
+            )
+    };
+
+    col()
+        .key("queue")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(body)
+}
+
+fn queue_row(s: &State, p: &Palette, index: usize) -> El {
+    let Some(track) = s.queue.get(index) else {
+        return row().h(56.0);
+    };
+    let is_current = s.current == Some(index);
+    let playing = is_current && s.playback.is_playing();
+    let palette = *p;
+    row()
+        .key(format!("q-row-{}", track.id))
+        .role("button")
+        .label(format!("Play {} by {}", track.title, track.artist))
+        .a11y_selected(is_current)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(56.0)
+        .px(12.0)
+        .gap(12.0)
+        .items_center()
+        .radius(10.0)
+        .fill(if is_current {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if is_current { p.accent_soft } else { p.hover })
+        .press_fill(p.press)
+        .on_press(move |s: &mut State| app::play_from_queue(s, index))
+        .child(el().w(24.0).center().child(if playing {
+            eq_bars(3.0, p.accent, &palette)
+        } else {
+            text(format!("{}", index + 1)).font(MONO).color(p.faint)
+        }))
+        .child(tiny_art(track, &palette))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(track.title.clone())
+                        .font(ROW_TITLE)
+                        .color(if is_current { p.accent } else { p.text })
+                        .truncate(),
+                )
+                .child(
+                    text(if track.artist.is_empty() {
+                        "Unknown artist".into()
+                    } else {
+                        track.artist.clone()
+                    })
+                    .font(ROW_SUB)
+                    .color(p.muted)
+                    .truncate(),
+                ),
+        )
+        .child(
+            text(if track.album.is_empty() {
+                "—".into()
+            } else {
+                track.album.clone()
+            })
+            .font(ROW_SUB)
+            .color(p.faint)
+            .w(180.0)
+            .truncate(),
+        )
+        .child(
+            text(track.clock())
+                .font(MONO)
+                .color(p.muted)
+                .w(52.0)
+                .align(Align::End),
+        )
+        .child(
+            el().size(30.0, 30.0)
+                .radius(15.0)
+                .center()
+                .fill(if is_current { p.accent } else { p.surface_2 })
+                .child(icon(
+                    if playing { Icon::Pause } else { Icon::Play },
+                    11.0,
+                    if is_current { p.on_accent } else { p.muted },
+                )),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Shared pieces
+// ---------------------------------------------------------------------------
+
+fn empty_screen(p: &Palette, kind: Icon, title: &str, body: &str, actions: Vec<El>) -> El {
+    let mut col_el = col()
+        .key("empty")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .center()
+        .gap(8.0)
+        .px(40.0)
+        .child(
+            el().size(64.0, 64.0)
+                .radius(20.0)
+                .center()
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .child(icon(kind, 26.0, p.muted)),
+        )
+        .child(text(title).font(H2).color(p.text).mt(8.0))
+        .child(
+            text(body)
+                .font(BODY)
+                .color(p.muted)
+                .align(Align::Center)
+                .wrap()
+                .max_w(400.0),
+        );
+    if !actions.is_empty() {
+        let mut row_el = row().gap(10.0).mt(12.0);
+        for action in actions {
+            row_el = row_el.child(action);
+        }
+        col_el = col_el.child(row_el);
+    }
+    col_el
+}
+
+fn primary_button(key: &str, label: &str, kind: Option<Icon>, p: &Palette) -> El {
+    let mut el = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(38.0)
+        .px(14.0)
+        .gap(7.0)
+        .radius(10.0)
+        .center()
+        .items_center()
+        .fill(p.accent)
+        .hover_fill(p.accent_hover)
+        .press_fill(p.accent_hover)
+        .hover_scale(1.015)
+        .press_scale(0.98);
+    if let Some(kind) = kind {
+        el = el.child(icon(kind, 13.0, p.on_accent));
+    }
+    el.child(text(label).font(BUTTON).color(p.on_accent))
+}
+
+fn secondary_button(key: &str, label: &str, p: &Palette) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(38.0)
+        .px(14.0)
+        .center()
+        .radius(10.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .hover_fill(p.hover)
+        .press_fill(p.press)
+        .press_scale(0.98)
+        .child(text(label).font(BUTTON).color(p.text))
+}
+
+fn ghost_button(key: &str, label: &str, p: &Palette) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(34.0)
+        .px(10.0)
+        .center()
+        .radius(8.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.press)
+        .child(text(label).font(TextStyle::new(12.0, 520.0)).color(p.muted))
+}
+
+/// Static level bars used as a "playing" mark.
+fn eq_bars(scale: f32, color: Color, _p: &Palette) -> El {
+    let heights = [6.0, 11.0, 8.0, 12.0];
+    let mut bars = row().h(14.0).items_end().gap(2.0);
+    for (i, h) in heights.iter().enumerate() {
+        bars = bars.child(
+            el().w(2.5)
+                .h(h * scale / 3.0)
+                .radius(1.25)
+                .fill(color.alpha(if i == 1 { 1.0 } else { 0.72 })),
+        );
+    }
+    bars
+}
+
+// Silence an unused-import warning when the palette helper is not referenced.
+#[allow(dead_code)]
+fn _keep(p: Color) -> Color {
+    p
+}

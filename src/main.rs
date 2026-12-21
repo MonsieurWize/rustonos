@@ -1,0 +1,47 @@
+//! Rustonos — send the music on this PC to Sonos speakers over UPnP.
+//!
+//! `cargo run` opens the window. On Windows, build with `cargo build --release`.
+//! Headless snapshots: `cargo run -- --snap out.png --scene library`.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod app;
+mod library;
+mod model;
+mod server;
+mod sonos;
+mod ui;
+
+use rune::{App, AppSpec};
+
+use crate::app::State;
+
+const SCENES: &[(&str, fn(&mut State))] = &[
+    ("now", |s| s.load_demo("now")),
+    ("paused", |s| s.load_demo("paused")),
+    ("library", |s| s.load_demo("library")),
+    ("queue", |s| s.load_demo("queue")),
+    ("empty", |s| s.load_demo("empty")),
+    ("library-empty", |s| s.load_demo("library-empty")),
+    ("search-empty", |s| s.load_demo("search-empty")),
+    ("no-speakers", |s| s.load_demo("no-speakers")),
+    ("toast", |s| s.load_demo("toast")),
+    ("importing", |s| s.load_demo("importing")),
+    ("drop", |s| s.load_demo("drop")),
+];
+
+fn main() {
+    let spec = AppSpec::<State> {
+        min_size: Some((960.0, 620.0)),
+        setup: Some(app::setup),
+        poll: Some(app::poll),
+        on_key: Some(app::on_key),
+        scenes: SCENES,
+        ..AppSpec::new("Rustonos", (1180.0, 760.0), || unreachable!(), ui::view)
+    };
+    rune::set_app_id("dev.rustonos.app");
+    let app = App::new(spec);
+    let handle = app.handle();
+    app.init(move || State::new(handle)).run();
+}

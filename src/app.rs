@@ -1,0 +1,820 @@
+//! Application state and the background work around it: discovery, library scan, media
+//! server, command dispatch and 1 Hz transport polling.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rune::task;
+use rune::{AppHandle, FileDialogOptions, Latest, TextEdit, Tx, Waker};
+
+use crate::library;
+use crate::model::{Playback, Speaker, Tab, Track, hash_str};
+use crate::server::MediaServer;
+use crate::sonos;
+
+pub struct State {
+    pub handle: AppHandle<State>,
+
+    // Local media server that Sonos pulls audio from.
+    pub server: Option<MediaServer>,
+    pub server_error: Option<String>,
+
+    // Speakers.
+    pub speakers: Vec<Speaker>,
+    pub active: Option<usize>,
+    pub scanning: bool,
+    pub scan: Latest<Vec<Speaker>>,
+
+    // Library.
+    pub library: Vec<Track>,
+    pub library_loading: bool,
+    pub library_scan: Latest<Vec<Track>>,
+    pub query: TextEdit,
+    pub visible: Vec<usize>,
+    pub visible_keys: Vec<String>,
+    pub importing: bool,
+
+    // Playback.
+    pub playback: Playback,
+    pub queue: Vec<Track>,
+    pub current: Option<usize>,
+    /// Local metadata for the queue track that is playing, when we started it.
+    pub now_track: Option<Track>,
+    /// (speaker id, status result): stale answers from a previously selected speaker are dropped.
+    pub status: Latest<(String, Result<Playback, String>)>,
+    pub volume: f32,
+    pub dragging_volume: bool,
+    pub seek_preview: Option<u32>,
+    pub last_request: f64,
+    /// Speaker commands currently in flight; status polling pauses so stale state
+    /// cannot overwrite optimistic updates.
+    pub pending: usize,
+
+    // View.
+    pub tab: Tab,
+    pub frame: f64,
+    pub toast: Option<(String, f64)>,
+    pub drop_hover: bool,
+    /// Headless snapshot fixtures: poll stops talking to real devices.
+    pub demo: bool,
+}
+
+impl State {
+    pub fn new(handle: AppHandle<State>) -> Self {
+        let (server, server_error) = match MediaServer::start() {
+            Ok(server) => (Some(server), None),
+            Err(err) => (None, Some(err)),
+        };
+        let mut state = State {
+            handle,
+            server,
+            server_error,
+            speakers: Vec::new(),
+            active: None,
+            scanning: false,
+            scan: Latest::default(),
+            library: Vec::new(),
+            library_loading: false,
+            library_scan: Latest::default(),
+            query: TextEdit::new(""),
+            visible: Vec::new(),
+            visible_keys: Vec::new(),
+            importing: false,
+            playback: Playback::default(),
+            queue: Vec::new(),
+            current: None,
+            now_track: None,
+            status: Latest::default(),
+            volume: 0.35,
+            dragging_volume: false,
+            seek_preview: None,
+            last_request: -10.0,
+            pending: 0,
+            tab: Tab::NowPlaying,
+            frame: 0.0,
+            toast: None,
+            drop_hover: false,
+            demo: false,
+        };
+        state.rebuild_visible();
+        state
+    }
+
+    pub fn active_speaker(&self) -> Option<&Speaker> {
+        self.active.and_then(|i| self.speakers.get(i))
+    }
+
+    pub fn toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), self.frame));
+    }
+
+    pub fn rebuild_visible(&mut self) {
+        let query = self.query.text.clone();
+        self.visible.clear();
+        self.visible_keys.clear();
+        for (i, track) in self.library.iter().enumerate() {
+            if track.find(&query) {
+                self.visible.push(i);
+                self.visible_keys.push(format!("lib-{}", track.id));
+            }
+        }
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.scan.set_waker(waker.clone());
+        self.library_scan.set_waker(waker.clone());
+        self.status.set_waker(waker);
+    }
+
+    pub fn start_scan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.scan.request((), |_| sonos::discover());
+    }
+
+    pub fn start_library_scan(&mut self) {
+        if self.library_loading {
+            return;
+        }
+        self.library_loading = true;
+        self.library_scan.request((), |_| library::scan_default());
+    }
+
+    pub fn request_status(&mut self) {
+        let Some(speaker) = self.active_speaker().cloned() else {
+            return;
+        };
+        if self.status.is_busy() || self.pending > 0 {
+            return;
+        }
+        self.status.request(speaker, |speaker| {
+            let id = speaker.id.clone();
+            (id, sonos::status(&speaker))
+        });
+    }
+}
+
+/// Called once before the first frame. Starts discovery and the library scan.
+pub fn setup(s: &mut State, waker: Waker) {
+    s.set_waker(waker);
+    if s.demo {
+        return;
+    }
+    s.start_scan();
+    s.start_library_scan();
+}
+
+/// Called at the start of every frame. Returns true when state changed.
+pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.frame = now;
+    if s.demo {
+        return false;
+    }
+    let mut changed = false;
+
+    if let Some(found) = s.scan.take() {
+        let previous = s.active_speaker().map(|sp| sp.id.clone());
+        s.speakers = found;
+        s.scanning = false;
+        s.active = previous
+            .as_ref()
+            .and_then(|id| s.speakers.iter().position(|sp| &sp.id == id))
+            .or_else(|| (!s.speakers.is_empty()).then_some(0));
+        // A different speaker is selected: its playback is not our local queue.
+        if s.active_speaker().map(|sp| sp.id.clone()) != previous {
+            s.reset_playback_view();
+        }
+        if s.speakers.is_empty() {
+            s.toast("No Sonos speaker answered. Check Wi-Fi and try again.");
+        }
+        changed = true;
+        tx.instant();
+    }
+
+    if let Some(tracks) = s.library_scan.take() {
+        if let Some(server) = &s.server {
+            server.register(&tracks);
+        }
+        s.library = tracks;
+        s.library_loading = false;
+        s.rebuild_visible();
+        changed = true;
+        tx.instant();
+    }
+
+    if let Some((id, result)) = s.status.take() {
+        let current = s.active_speaker().map(|sp| sp.id == id).unwrap_or(false);
+        // Ignore answers from a speaker that is no longer selected, or that landed while
+        // one of our commands was still changing the speaker state.
+        if current && s.pending == 0 {
+            match result {
+                Ok(playback) => {
+                    if !s.dragging_volume {
+                        s.volume = playback.volume;
+                    }
+                    // Queue playback reports a 1-based track number into our queue.
+                    let track_no = playback.track_no as usize;
+                    if track_no >= 1 && track_no <= s.queue.len() {
+                        let idx = track_no - 1;
+                        if s.current != Some(idx) || s.now_track.as_ref() != s.queue.get(idx) {
+                            s.current = Some(idx);
+                            s.now_track = Some(s.queue[idx].clone());
+                        }
+                    }
+                    let preview = s.seek_preview;
+                    s.playback = playback;
+                    if let Some(preview) = preview {
+                        s.playback.position = preview;
+                    }
+                }
+                Err(err) => {
+                    if s.toast.is_none() {
+                        s.toast(format!("Speaker: {}", short_error(&err)));
+                    }
+                }
+            }
+            s.last_request = now;
+            changed = true;
+        } else if current {
+            // A command finished while this status was in flight: poll again next tick.
+            s.last_request = -10.0;
+        }
+    }
+
+    if s.active.is_some() {
+        if s.pending == 0 && now - s.last_request > 0.9 && !s.status.is_busy() {
+            s.last_request = now;
+            s.request_status();
+        }
+        tx.wake_after(Duration::from_millis(if s.pending > 0 { 200 } else { 950 }));
+    }
+
+    if let Some((_, at)) = &s.toast {
+        if now - at > 4.8 {
+            s.toast = None;
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis(700));
+        }
+    }
+
+    changed
+}
+
+impl State {
+    fn reset_playback_view(&mut self) {
+        self.playback = Playback::default();
+        self.queue.clear();
+        self.current = None;
+        self.now_track = None;
+        self.seek_preview = None;
+        self.last_request = -10.0;
+        self.request_status();
+    }
+}
+
+pub fn short_error(err: &str) -> String {
+    let err = err.trim();
+    if err.is_empty() {
+        "unknown error".into()
+    } else {
+        err.chars().take(140).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// Picks the speaker with index `index` and starts polling it.
+pub fn select_speaker(s: &mut State, index: usize, tx: &mut Tx) {
+    if index >= s.speakers.len() || s.active == Some(index) {
+        return;
+    }
+    s.active = Some(index);
+    s.reset_playback_view();
+    tx.request_poll();
+}
+
+pub fn scan_again(s: &mut State, tx: &mut Tx) {
+    s.start_scan();
+    tx.request_poll();
+}
+
+/// Runs a speaker command on a worker thread and reports failures in the toast bar.
+fn run_command<F>(s: &mut State, label: &'static str, command: F)
+where
+    F: FnOnce(Speaker) -> Result<(), String> + Send + 'static,
+{
+    let Some(speaker) = s.active_speaker().cloned() else {
+        s.toast("Select a Sonos speaker first.");
+        return;
+    };
+    let handle = s.handle.clone();
+    s.pending += 1;
+    let spawned = task::spawn(label, move || {
+        let result = command(speaker);
+        handle.update(move |s: &mut State, tx: &mut Tx| {
+            s.pending = s.pending.saturating_sub(1);
+            if let Err(err) = result {
+                s.toast(format!("{label}: {}", short_error(&err)));
+            }
+            s.last_request = -10.0;
+            tx.request_poll();
+        });
+    });
+    if let Err(err) = spawned {
+        s.pending = s.pending.saturating_sub(1);
+        s.toast(format!("Could not start {label}: {err}"));
+    }
+}
+
+fn media_urls(s: &State, tracks: &[Track]) -> Option<Vec<String>> {
+    let server = s.server.as_ref()?;
+    Some(tracks.iter().map(|t| server.url_for(t)).collect())
+}
+
+/// Sends `queue` to the active speaker, starting at 0-based `index`.
+pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
+    if queue.is_empty() || index >= queue.len() {
+        return;
+    }
+    let Some(server) = s.server.clone() else {
+        s.toast("Local media server is not running. Restart Rustonos.");
+        return;
+    };
+    server.register(&queue);
+    let Some(urls) = media_urls(s, &queue) else {
+        return;
+    };
+    let track = queue[index].clone();
+
+    // Optimistic UI; the next status poll confirms it.
+    s.queue = queue.clone();
+    s.current = Some(index);
+    s.now_track = Some(track.clone());
+    s.playback = Playback {
+        state: "PLAYING".into(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        position: 0,
+        duration: track.secs,
+        volume: s.volume,
+        track_no: (index + 1) as u32,
+    };
+    s.seek_preview = None;
+    s.tab = Tab::NowPlaying;
+
+    let to_send = queue.clone();
+    run_command(s, "play", move |speaker| {
+        sonos::play_queue(&speaker, &to_send, &urls, index)
+    });
+}
+
+/// Most tracks sent to Sonos in one go: every queue entry is one SOAP round trip.
+const MAX_QUEUE: usize = 150;
+
+/// Plays a library track; the queue becomes the tracks currently visible in the library,
+/// capped to a window around the chosen track so large libraries start playing quickly.
+pub fn play_from_library(s: &mut State, track_index: usize) {
+    let all: Vec<Track> = s
+        .visible
+        .iter()
+        .filter_map(|&i| s.library.get(i).cloned())
+        .collect();
+    let Some(position) = all
+        .iter()
+        .position(|t| Some(t) == s.library.get(track_index))
+    else {
+        return;
+    };
+    if all.len() <= MAX_QUEUE {
+        play_queue(s, all, position);
+        return;
+    }
+    let lead = MAX_QUEUE / 3;
+    let first = position.saturating_sub(lead).min(all.len() - MAX_QUEUE);
+    let queue: Vec<Track> = all[first..first + MAX_QUEUE].to_vec();
+    let start = position - first;
+    s.toast(format!(
+        "Queued {MAX_QUEUE} tracks around this one; search or open a folder to narrow it."
+    ));
+    play_queue(s, queue, start);
+}
+
+/// Plays queue entry `index`.
+pub fn play_from_queue(s: &mut State, index: usize) {
+    let queue = s.queue.clone();
+    if index >= queue.len() {
+        return;
+    }
+    play_queue(s, queue, index);
+}
+
+pub fn toggle_play(s: &mut State) {
+    let playing = s.playback.is_playing();
+    s.playback.state = if playing {
+        "PAUSED_PLAYBACK".into()
+    } else {
+        "PLAYING".into()
+    };
+    run_command(s, if playing { "pause" } else { "play" }, move |speaker| {
+        if playing {
+            sonos::pause(&speaker)
+        } else {
+            sonos::play(&speaker)
+        }
+    });
+}
+
+pub fn next_track(s: &mut State) {
+    if let Some(i) = s.current {
+        if i + 1 < s.queue.len() {
+            s.current = Some(i + 1);
+            s.now_track = Some(s.queue[i + 1].clone());
+            s.playback.position = 0;
+            s.playback.track_no = (i + 2) as u32;
+        }
+    }
+    run_command(s, "next", |speaker| sonos::next(&speaker));
+}
+
+pub fn previous_track(s: &mut State) {
+    if let Some(i) = s.current {
+        if i > 0 {
+            s.current = Some(i - 1);
+            s.now_track = Some(s.queue[i - 1].clone());
+            s.playback.position = 0;
+            s.playback.track_no = i as u32;
+        }
+    }
+    run_command(s, "previous", |speaker| sonos::previous(&speaker));
+}
+
+pub fn seek_to(s: &mut State, secs: u32) {
+    s.playback.position = secs;
+    s.seek_preview = None;
+    run_command(s, "seek", move |speaker| {
+        sonos::seek_seconds(&speaker, secs)
+    });
+}
+
+pub fn nudge_seek(s: &mut State, delta: i32) {
+    let duration = current_duration(s);
+    if duration == 0 {
+        return;
+    }
+    let current = s.seek_preview.unwrap_or(s.playback.position) as i64;
+    let target = (current + i64::from(delta)).clamp(0, i64::from(duration)) as u32;
+    seek_to(s, target);
+}
+
+pub fn clear_queue(s: &mut State) {
+    s.queue.clear();
+    s.current = None;
+    s.now_track = None;
+    s.seek_preview = None;
+    s.playback = Playback {
+        volume: s.playback.volume,
+        ..Playback::default()
+    };
+    run_command(s, "clear queue", |speaker| {
+        let _ = sonos::av_clear(&speaker);
+        sonos::stop(&speaker)
+    });
+}
+
+/// Sets volume locally while dragging. Call [`commit_volume`] when the drag ends.
+pub fn drag_volume(s: &mut State, value: f32) {
+    s.dragging_volume = true;
+    s.volume = value.clamp(0.0, 1.0);
+}
+
+pub fn commit_volume(s: &mut State) {
+    s.dragging_volume = false;
+    let volume = s.volume.clamp(0.0, 1.0);
+    s.playback.volume = volume;
+    run_command(s, "volume", move |speaker| {
+        sonos::set_volume(&speaker, volume)
+    });
+}
+
+pub fn nudge_volume(s: &mut State, delta: f32) {
+    s.volume = (s.volume + delta).clamp(0.0, 1.0);
+    commit_volume(s);
+}
+
+// ---------------------------------------------------------------------------
+// Adding music
+// ---------------------------------------------------------------------------
+
+const AUDIO_FILTER: &[&str] = &[
+    "mp3", "flac", "m4a", "aac", "wav", "aiff", "aif", "ogg", "oga", "opus", "wma",
+];
+
+pub fn add_music_dialog(_s: &mut State, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Add music to Rustonos".into(),
+        ..Default::default()
+    }
+    .filter("Audio files", AUDIO_FILTER);
+    tx.open_files(options, |s: &mut State, result, _tx| match result {
+        Ok(Some(paths)) => import_paths(s, paths),
+        Ok(None) => {}
+        Err(err) => s.toast(format!("File dialog: {err}")),
+    });
+}
+
+/// Reads tags and adds audio files (or folders) to the library.
+pub fn import_paths(s: &mut State, paths: Vec<PathBuf>) {
+    if paths.is_empty() || s.importing {
+        return;
+    }
+    s.importing = true;
+    let handle = s.handle.clone();
+    let spawned = task::spawn("import music", move || {
+        let found = library::tracks_from_paths(paths);
+        handle.update(move |s: &mut State, tx: &mut Tx| {
+            s.importing = false;
+            if let Some(server) = &s.server {
+                server.register(&found);
+            }
+            let mut added = 0usize;
+            for track in found {
+                if !s.library.iter().any(|t| t.id == track.id) {
+                    s.library.push(track);
+                    added += 1;
+                }
+            }
+            library::sort(&mut s.library);
+            s.rebuild_visible();
+            if added == 0 {
+                s.toast("No new tracks found in that selection.");
+            } else if added == 1 {
+                s.toast("Added 1 track to the library.");
+            } else {
+                s.toast(format!("Added {added} tracks to the library."));
+            }
+            tx.request_poll();
+        });
+    });
+    if let Err(err) = spawned {
+        s.importing = false;
+        s.toast(format!("Could not import: {err}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display helpers
+// ---------------------------------------------------------------------------
+
+/// Duration to show for the current track (local metadata wins when available).
+pub fn current_duration(s: &State) -> u32 {
+    if let Some(track) = &s.now_track {
+        if track.secs > 0 {
+            return track.secs;
+        }
+    }
+    s.playback.duration
+}
+
+/// What the Now Playing screen should show: our own queue metadata when we started the
+/// track, otherwise whatever the speaker reported.
+pub struct Showing {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: u32,
+    pub elapsed: u32,
+    pub from_queue: bool,
+}
+
+pub fn now_showing(s: &State) -> Option<Showing> {
+    if let Some(track) = &s.now_track {
+        let duration = if track.secs > 0 {
+            track.secs
+        } else {
+            s.playback.duration
+        };
+        return Some(Showing {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration,
+            elapsed: s.seek_preview.unwrap_or(s.playback.position),
+            from_queue: true,
+        });
+    }
+    if s.playback.has_track() {
+        let duration = s.playback.duration;
+        return Some(Showing {
+            title: s.playback.title.clone(),
+            artist: s.playback.artist.clone(),
+            album: s.playback.album.clone(),
+            duration,
+            elapsed: s.seek_preview.unwrap_or(s.playback.position),
+            from_queue: false,
+        });
+    }
+    None
+}
+
+pub fn status_line(s: &State) -> String {
+    let Some(speaker) = s.active_speaker() else {
+        return if s.scanning {
+            "Searching for speakers…".into()
+        } else {
+            "No speaker connected".into()
+        };
+    };
+    if s.playback.is_playing() {
+        format!("Playing on {}", speaker.model)
+    } else if s.playback.state == "PAUSED_PLAYBACK" {
+        format!("Paused on {}", speaker.model)
+    } else if s.playback.state == "TRANSITIONING" {
+        format!("Buffering on {}", speaker.model)
+    } else {
+        format!("Ready on {}", speaker.model)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless snapshot fixtures
+// ---------------------------------------------------------------------------
+
+impl State {
+    /// Fills the state with believable local data for `--scene` snapshots.
+    pub fn load_demo(&mut self, kind: &str) {
+        self.demo = true;
+        self.scanning = false;
+        self.library_loading = false;
+        self.speakers = vec![
+            Speaker {
+                id: "uuid:RINCON_000E58A9B7A401400".into(),
+                room: "Living Room".into(),
+                model: "Sonos One".into(),
+                av_control: String::new(),
+                rc_control: String::new(),
+            },
+            Speaker {
+                id: "uuid:RINCON_000E58A9B7A402500".into(),
+                room: "Kitchen".into(),
+                model: "Sonos Era 100".into(),
+                av_control: String::new(),
+                rc_control: String::new(),
+            },
+            Speaker {
+                id: "uuid:RINCON_000E58A9B7A403600".into(),
+                room: "Studio".into(),
+                model: "Sonos Five".into(),
+                av_control: String::new(),
+                rc_control: String::new(),
+            },
+        ];
+
+        let rows: [(&str, &str, &str, u32, &str); 9] = [
+            (
+                "Midnight City",
+                "M83",
+                "Hurry Up, We're Dreaming",
+                243,
+                "mp3",
+            ),
+            ("Weightless", "Marconi Union", "Weightless", 483, "flac"),
+            ("Teardrop", "Massive Attack", "Mezzanine", 330, "flac"),
+            ("Nightcall", "Kavinsky", "OutRun", 258, "mp3"),
+            ("A Walk", "Tycho", "Dive", 316, "m4a"),
+            ("Intro", "The xx", "xx", 128, "flac"),
+            ("Sunset Lover", "Petit Biscuit", "Presence", 238, "mp3"),
+            ("Awake", "Tycho", "Awake", 283, "flac"),
+            (
+                "Strobe",
+                "Deadmau5",
+                "For Lack of a Better Name",
+                637,
+                "wav",
+            ),
+        ];
+        self.library = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(title, artist, album, secs, ext))| Track {
+                id: hash_str(title) ^ (i as u64),
+                path: PathBuf::from(format!("/Music/{artist}/{album}/{title}.{ext}")),
+                title: title.into(),
+                artist: artist.into(),
+                album: album.into(),
+                secs,
+                ext: ext.into(),
+            })
+            .collect();
+
+        let queue: Vec<Track> = self.library.iter().take(6).cloned().collect();
+        let current = 1usize;
+        let track = queue[current].clone();
+        self.queue = queue;
+        self.current = Some(current);
+        self.now_track = Some(track.clone());
+        self.volume = 0.42;
+        self.playback = Playback {
+            state: "PLAYING".into(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            position: 74,
+            duration: track.secs,
+            volume: 0.42,
+            track_no: (current + 1) as u32,
+        };
+
+        match kind {
+            "library" => self.tab = Tab::Library,
+            "queue" => self.tab = Tab::Queue,
+            "paused" => {
+                self.tab = Tab::NowPlaying;
+                self.playback.state = "PAUSED_PLAYBACK".into();
+                self.playback.position = 131;
+            }
+            "search-empty" => {
+                self.tab = Tab::Library;
+                self.query.text = "zzz".into();
+            }
+            "library-empty" => {
+                self.tab = Tab::Library;
+                self.library.clear();
+                self.queue.clear();
+                self.current = None;
+                self.now_track = None;
+                self.playback = Playback::default();
+            }
+            "empty" => {
+                self.tab = Tab::NowPlaying;
+                self.active = Some(0);
+                self.queue.clear();
+                self.current = None;
+                self.now_track = None;
+                self.playback = Playback {
+                    volume: 0.42,
+                    ..Playback::default()
+                };
+            }
+            "no-speakers" => {
+                self.tab = Tab::NowPlaying;
+                self.active = None;
+                self.speakers.clear();
+                self.queue.clear();
+                self.current = None;
+                self.now_track = None;
+                self.playback = Playback::default();
+            }
+            _ => self.tab = Tab::NowPlaying,
+        }
+        if kind != "no-speakers" {
+            self.active = Some(0);
+        }
+        if kind == "toast" {
+            self.toast = Some(("Added 12 tracks to the library.".into(), 0.0));
+        }
+        if kind == "importing" {
+            self.tab = Tab::Library;
+            self.importing = true;
+        }
+        if kind == "drop" {
+            self.drop_hover = true;
+        }
+        self.rebuild_visible();
+    }
+}
+
+/// App-level shortcuts for keys no focused control claimed.
+pub fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('1') {
+        s.tab = Tab::NowPlaying;
+        tx.instant();
+        return true;
+    }
+    if ev.is_command('2') {
+        s.tab = Tab::Library;
+        tx.instant();
+        return true;
+    }
+    if ev.is_command('3') {
+        s.tab = Tab::Queue;
+        tx.instant();
+        return true;
+    }
+    if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        if let rune::Key::Text(t) = &ev.key {
+            if t == " " {
+                if s.active_speaker().is_some() {
+                    toggle_play(s);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

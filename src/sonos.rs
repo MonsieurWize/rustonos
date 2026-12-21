@@ -1,0 +1,515 @@
+//! Sonos over UPnP: SSDP discovery, device description parsing and AVTransport /
+//! RenderingControl SOAP calls.
+
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use crate::library::content_type;
+use crate::model::{Playback, Speaker, Track};
+
+const AV: &str = "urn:schemas-upnp-org:service:AVTransport:1";
+const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
+const ZONE_PLAYER: &str = "urn:schemas-upnp-org:device:ZonePlayer:1";
+
+fn agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(4))
+                .build()
+        })
+        .clone()
+}
+
+/// Finds Sonos players on the local network with SSDP, then reads their descriptions.
+/// Blocking: call it off the UI thread. Returns an empty list when nothing answers.
+pub fn discover() -> Vec<Speaker> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(450)));
+    let message = format!(
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {ZONE_PLAYER}\r\n\r\n"
+    );
+    let multicast: SocketAddr = "239.255.255.250:1900".parse().unwrap();
+    for _ in 0..3 {
+        let _ = sock.send_to(message.as_bytes(), multicast);
+    }
+
+    let started = Instant::now();
+    let mut locations: Vec<String> = Vec::new();
+    let mut buf = [0u8; 4096];
+    while started.elapsed() < Duration::from_millis(2400) {
+        match sock.recv_from(&mut buf) {
+            Ok((n, _)) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                if let Some(loc) = header(&text, "location") {
+                    if !locations.iter().any(|l| l == &loc) {
+                        locations.push(loc);
+                    }
+                }
+            }
+            Err(_) => { /* timeout: keep listening until the window closes */ }
+        }
+    }
+
+    let agent = agent();
+    let mut speakers: Vec<Speaker> = Vec::new();
+    for location in locations {
+        if let Ok(xml) = http_get(&agent, &location) {
+            if let Some(sp) = parse_description(&location, &xml) {
+                if !speakers.iter().any(|s| s.id == sp.id) {
+                    speakers.push(sp);
+                }
+            }
+        }
+    }
+    speakers.sort_by(|a, b| a.room.to_lowercase().cmp(&b.room.to_lowercase()));
+    speakers
+}
+
+fn header(message: &str, name: &str) -> Option<String> {
+    for line in message.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case(name) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn http_get(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    agent
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())
+}
+
+/// Parses a Sonos device description (`/xml/device_description.xml`).
+pub fn parse_description(location: &str, xml: &str) -> Option<Speaker> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let device = doc
+        .descendants()
+        .find(|n| n.has_tag_name("device") && !n.is_root())?;
+    let child = |name: &str| {
+        device
+            .children()
+            .find(|n| n.has_tag_name(name))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    };
+    let room = child("roomName").or_else(|| child("friendlyName"))?;
+    let model = child("modelName").unwrap_or_else(|| "Sonos".into());
+    let id = child("UDN")?;
+
+    let base = base_url(location)?;
+    let mut av = None;
+    let mut rc = None;
+    for service in doc.descendants().filter(|n| n.has_tag_name("service")) {
+        let text = |name: &str| {
+            service
+                .children()
+                .find(|n| n.has_tag_name(name))
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .unwrap_or("")
+        };
+        let kind = text("serviceType");
+        let control = resolve_url(&base, text("controlURL"));
+        if kind.contains("AVTransport") {
+            av = control;
+        } else if kind.contains("RenderingControl") {
+            rc = control;
+        }
+    }
+    Some(Speaker {
+        id,
+        room,
+        model,
+        av_control: av?,
+        rc_control: rc?,
+    })
+}
+
+fn base_url(location: &str) -> Option<String> {
+    let (scheme, rest) = location.split_once("://")?;
+    let host = rest.split('/').next()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
+fn resolve_url(base: &str, control: &str) -> Option<String> {
+    let control = control.trim();
+    if control.is_empty() {
+        return None;
+    }
+    if control.starts_with("http://") || control.starts_with("https://") {
+        Some(control.to_string())
+    } else if control.starts_with('/') {
+        Some(format!("{base}{control}"))
+    } else {
+        Some(format!("{base}/{control}"))
+    }
+}
+
+fn soap(
+    _speaker: &Speaker,
+    control: &str,
+    service: &str,
+    action: &str,
+    args: &str,
+) -> Result<String, String> {
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+         <s:Body><u:{action} xmlns:u=\"{service}\">{args}</u:{action}></s:Body></s:Envelope>"
+    );
+    let soap_action = format!("\"{service}#{action}\"");
+    let response = agent()
+        .post(control)
+        .set("Content-Type", "text/xml; charset=\"utf-8\"")
+        .set("SOAPACTION", &soap_action)
+        .send_string(&body);
+    match response {
+        Ok(res) => res.into_string().map_err(|e| format!("{action}: {e}")),
+        Err(ureq::Error::Status(code, res)) => {
+            let detail = res.into_string().unwrap_or_default();
+            Err(format!(
+                "{action} failed (HTTP {code}): {}",
+                upnp_error(&detail)
+            ))
+        }
+        Err(e) => Err(format!("{action}: {e}")),
+    }
+}
+
+fn upnp_error(xml: &str) -> String {
+    text_of(xml, "errorDescription").unwrap_or_else(|| "speaker refused the command".into())
+}
+
+fn text_of(xml: &str, name: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    doc.descendants()
+        .find(|n| n.has_tag_name(name))
+        .and_then(|n| n.text())
+        .map(|t| t.trim().to_string())
+}
+
+fn av(speaker: &Speaker, action: &str, args: &str) -> Result<String, String> {
+    soap(speaker, &speaker.av_control, AV, action, args)
+}
+
+fn rc(speaker: &Speaker, action: &str, args: &str) -> Result<String, String> {
+    soap(speaker, &speaker.rc_control, RC, action, args)
+}
+
+/// Reads transport state, position, current track metadata and volume.
+pub fn status(speaker: &Speaker) -> Result<Playback, String> {
+    let info = av(speaker, "GetTransportInfo", "<InstanceID>0</InstanceID>")?;
+    let state = text_of(&info, "CurrentTransportState").unwrap_or_default();
+
+    let position = av(speaker, "GetPositionInfo", "<InstanceID>0</InstanceID>")?;
+    let duration = parse_duration(&text_of(&position, "TrackDuration").unwrap_or_default());
+    let elapsed = parse_duration(&text_of(&position, "RelTime").unwrap_or_default());
+    let track_no = text_of(&position, "Track")
+        .and_then(|t| t.parse::<u32>().ok())
+        .unwrap_or(0);
+    let metadata = text_of(&position, "TrackMetaData").unwrap_or_default();
+    let (title, artist, album) = parse_didl(&metadata);
+
+    let volume = rc(
+        speaker,
+        "GetVolume",
+        "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+    )?;
+    let volume = text_of(&volume, "CurrentVolume")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0)
+        / 100.0;
+
+    Ok(Playback {
+        state,
+        title,
+        artist,
+        album,
+        position: elapsed,
+        duration,
+        volume,
+        track_no,
+    })
+}
+
+/// Reads title / creator / album out of DIDL-Lite metadata.
+pub fn parse_didl(xml: &str) -> (String, String, String) {
+    if xml.trim().is_empty() {
+        return (String::new(), String::new(), String::new());
+    }
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return (String::new(), String::new(), String::new());
+    };
+    let find = |names: &[&str]| {
+        doc.descendants()
+            .find(|n| names.iter().any(|name| n.has_tag_name(*name)))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    (
+        find(&["title"]),
+        find(&["creator", "artist"]),
+        find(&["album"]),
+    )
+}
+
+/// Replaces the speaker queue with `tracks`, starts at `start` (zero-based) and plays.
+/// `urls[i]` must be the media-server URL for `tracks[i]`.
+pub fn play_queue(
+    speaker: &Speaker,
+    tracks: &[Track],
+    urls: &[String],
+    start: usize,
+) -> Result<(), String> {
+    if tracks.is_empty() || tracks.len() != urls.len() {
+        return Err("Empty queue".into());
+    }
+    let start = start.min(tracks.len() - 1);
+
+    av(
+        speaker,
+        "RemoveAllTracksFromQueue",
+        "<InstanceID>0</InstanceID>",
+    )?;
+    for (track, url) in tracks.iter().zip(urls) {
+        let metadata = didl(track, url);
+        let args = format!(
+            "<InstanceID>0</InstanceID><EnqueuedURI>{}</EnqueuedURI><EnqueuedURIMetaData>{}</EnqueuedURIMetaData><DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued><EnqueueAsNext>0</EnqueueAsNext>",
+            escape_xml(url),
+            escape_xml(&metadata)
+        );
+        av(speaker, "AddURIToQueue", &args)?;
+    }
+    let queue_uri = format!("x-rincon-queue:{}#0", speaker.id);
+    av(
+        speaker,
+        "SetAVTransportURI",
+        &format!(
+            "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+            escape_xml(&queue_uri)
+        ),
+    )?;
+    seek_track(speaker, start + 1)?;
+    play(speaker)?;
+    Ok(())
+}
+
+fn seek_track(speaker: &Speaker, track_no: usize) -> Result<(), String> {
+    av(
+        speaker,
+        "Seek",
+        &format!("<InstanceID>0</InstanceID><Unit>TRACK_NR</Unit><Target>{track_no}</Target>"),
+    )?;
+    Ok(())
+}
+
+pub fn play(speaker: &Speaker) -> Result<(), String> {
+    av(
+        speaker,
+        "Play",
+        "<InstanceID>0</InstanceID><Speed>1</Speed>",
+    )?;
+    Ok(())
+}
+
+pub fn pause(speaker: &Speaker) -> Result<(), String> {
+    av(speaker, "Pause", "<InstanceID>0</InstanceID>")?;
+    Ok(())
+}
+
+pub fn next(speaker: &Speaker) -> Result<(), String> {
+    av(speaker, "Next", "<InstanceID>0</InstanceID>")?;
+    Ok(())
+}
+
+pub fn previous(speaker: &Speaker) -> Result<(), String> {
+    av(speaker, "Previous", "<InstanceID>0</InstanceID>")?;
+    Ok(())
+}
+
+pub fn stop(speaker: &Speaker) -> Result<(), String> {
+    av(speaker, "Stop", "<InstanceID>0</InstanceID>")?;
+    Ok(())
+}
+
+/// Empties the speaker's queue.
+pub fn av_clear(speaker: &Speaker) -> Result<(), String> {
+    av(
+        speaker,
+        "RemoveAllTracksFromQueue",
+        "<InstanceID>0</InstanceID>",
+    )?;
+    Ok(())
+}
+
+pub fn seek_seconds(speaker: &Speaker, secs: u32) -> Result<(), String> {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    av(
+        speaker,
+        "Seek",
+        &format!(
+            "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{h}:{m:02}:{s:02}</Target>"
+        ),
+    )?;
+    Ok(())
+}
+
+pub fn set_volume(speaker: &Speaker, volume: f32) -> Result<(), String> {
+    let v = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    rc(
+        speaker,
+        "SetVolume",
+        &format!(
+            "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{v}</DesiredVolume>"
+        ),
+    )?;
+    Ok(())
+}
+
+fn didl(track: &Track, url: &str) -> String {
+    let mime = content_type(&track.ext);
+    let duration = {
+        let h = track.secs / 3600;
+        let m = (track.secs % 3600) / 60;
+        let s = track.secs % 60;
+        format!("{h}:{m:02}:{s:02}")
+    };
+    format!(
+        "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">\
+         <item id=\"rustonos-{}\" parentID=\"0\" restricted=\"1\">\
+         <dc:title>{}</dc:title><dc:creator>{}</dc:creator><upnp:artist>{}</upnp:artist><upnp:album>{}</upnp:album>\
+         <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
+         <res protocolInfo=\"http-get:*:{mime}:*\" duration=\"{duration}\">{}</res>\
+         </item></DIDL-Lite>",
+        track.id,
+        escape_xml(&track.title),
+        escape_xml(&track.artist),
+        escape_xml(&track.artist),
+        escape_xml(&track.album),
+        escape_xml(url),
+    )
+}
+
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_duration(text: &str) -> u32 {
+    let mut total = 0u32;
+    let mut parts = 0;
+    for part in text.trim().split(':') {
+        let Ok(n) = part.parse::<u32>() else {
+            return 0;
+        };
+        total = total.saturating_mul(60).saturating_add(n);
+        parts += 1;
+    }
+    if parts == 0 { 0 } else { total }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DESC: &str = r#"<?xml version="1.0"?>
+    <root xmlns="urn:schemas-upnp-org:device-1-0">
+      <device>
+        <deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType>
+        <roomName>Living Room</roomName>
+        <modelName>Sonos One</modelName>
+        <UDN>uuid:RINCON_000E58A9B7A401400</UDN>
+        <serviceList>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+            <controlURL>/MediaRenderer/AVTransport/Control</controlURL>
+          </service>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+            <controlURL>/MediaRenderer/RenderingControl/Control</controlURL>
+          </service>
+        </serviceList>
+      </device>
+    </root>"#;
+
+    #[test]
+    fn description_gives_room_and_control_urls() {
+        let sp =
+            parse_description("http://192.168.1.30:1400/xml/device_description.xml", DESC).unwrap();
+        assert_eq!(sp.room, "Living Room");
+        assert_eq!(sp.model, "Sonos One");
+        assert_eq!(
+            sp.av_control,
+            "http://192.168.1.30:1400/MediaRenderer/AVTransport/Control"
+        );
+        assert_eq!(
+            sp.rc_control,
+            "http://192.168.1.30:1400/MediaRenderer/RenderingControl/Control"
+        );
+        assert_eq!(sp.id, "uuid:RINCON_000E58A9B7A401400");
+    }
+
+    #[test]
+    fn didl_metadata_reads_back() {
+        let track = Track {
+            id: 7,
+            path: "x.mp3".into(),
+            title: "Blue & Green".into(),
+            artist: "A <B>".into(),
+            album: "LP".into(),
+            secs: 181,
+            ext: "mp3".into(),
+        };
+        let xml = didl(&track, "http://192.168.1.2:5555/media/7.mp3");
+        let raw = text_of(&format!("<x>{}</x>", escape_xml(&xml)), "DIDL-Lite");
+        assert!(raw.is_none(), "an escaped DIDL is text, not a DIDL element");
+        let (title, artist, album) = parse_didl(&xml);
+        assert_eq!(title, "Blue & Green");
+        assert_eq!(artist, "A <B>");
+        assert_eq!(album, "LP");
+        assert!(xml.contains("duration=\"0:03:01\""));
+    }
+
+    #[test]
+    fn durations_parse() {
+        assert_eq!(parse_duration("0:03:01"), 181);
+        assert_eq!(parse_duration("12:34"), 754);
+        assert_eq!(parse_duration("NOT_IMPLEMENTED"), 0);
+        assert_eq!(parse_duration(""), 0);
+    }
+}
