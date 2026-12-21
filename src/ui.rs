@@ -1839,8 +1839,24 @@ fn logs(s: &State, p: &Palette) -> El {
                 .child(text(summary).font(META).color(p.muted).truncate()),
         )
         .child(
-            secondary_button("clear-logs", "Clear logs", p)
-                .on_press(|s: &mut State, tx: &mut Tx| app::clear_logs(s, tx)),
+            row()
+                .gap(8.0)
+                .child(
+                    secondary_button("copy-logs", "Copy logs", p).on_press(
+                        |s: &mut State, tx: &mut Tx| {
+                            let lines = if s.demo {
+                                s.logs.clone()
+                            } else {
+                                logging::snapshot()
+                            };
+                            tx.copy(lines.join("\n"));
+                        },
+                    ),
+                )
+                .child(
+                    secondary_button("clear-logs", "Clear logs", p)
+                        .on_press(|s: &mut State, tx: &mut Tx| app::clear_logs(s, tx)),
+                ),
         );
 
     let body = if lines.is_empty() {
@@ -1852,7 +1868,13 @@ fn logs(s: &State, p: &Palette) -> El {
             vec![],
         )
     } else {
-        let mut list = col().w_full().px(24.0).pt(10.0).pb(24.0).gap(2.0);
+        let mut list = col()
+            .w_full()
+            .px(24.0)
+            .pt(10.0)
+            .pb(24.0)
+            .gap(2.0)
+            .selection_group(true);
         for line in &lines {
             let lower = line.to_ascii_lowercase();
             let color = if lower.contains("failed")
@@ -1884,6 +1906,7 @@ fn logs(s: &State, p: &Palette) -> El {
                         text(line.clone())
                             .font(TextStyle::new(11.5, 450.0).mono().lh(17.0))
                             .color(color)
+                            .selectable(true)
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)

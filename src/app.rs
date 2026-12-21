@@ -395,6 +395,7 @@ where
         handle.update(move |s: &mut State, tx: &mut Tx| {
             s.pending = s.pending.saturating_sub(1);
             if let Err(err) = result {
+                logging::push(format!("Sonos command {label} failed: {err}"));
                 s.toast(format!("{label}: {}", short_error(&err)));
             }
             s.last_request = -10.0;
@@ -700,6 +701,7 @@ pub fn commit_volume(s: &mut State) {
     s.dragging_volume = false;
     let volume = s.volume.clamp(0.0, 1.0);
     s.playback.volume = volume;
+    logging::push(format!("Sonos volume -> {:.0}%", volume * 100.0));
     run_command(s, "volume", move |speaker| {
         sonos::set_volume(&speaker, volume)
     });

@@ -21,8 +21,9 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
 - **Fits the desktop**: frameless window with integrated minimize, maximize and close controls
   (plus dragging, Aero Snap and Windows 11 Snap Layouts), dark and light themes that follow
   Windows, keyboard navigation, focus states, empty states, and a full-window drop target.
-- **Built-in logs**: a **Logs** tab shows recent discovery, playback, PC audio capture and stream
-  activity, also written to `%LOCALAPPDATA%\Rustonos\rustonos.log` for diagnostics.
+- **Built-in logs**: a **Logs** tab shows selectable, copyable lines for recent discovery,
+  playback, PC audio capture and stream activity, also written to
+  `%LOCALAPPDATA%\Rustonos\rustonos.log` for diagnostics.
 
 ## Build and run on Windows
 

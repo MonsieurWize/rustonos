@@ -140,9 +140,11 @@ pub fn parse_description(location: &str, xml: &str) -> Option<Speaker> {
         };
         let kind = text("serviceType");
         let control = resolve_url(&base, text("controlURL"));
-        if kind.contains("AVTransport") {
+        // Match the exact service name: GroupRenderingControl also contains
+        // "RenderingControl" and rejects per-player volume actions with HTTP 500.
+        if kind.starts_with("urn:schemas-upnp-org:service:AVTransport:") {
             av = control;
-        } else if kind.contains("RenderingControl") {
+        } else if kind.starts_with("urn:schemas-upnp-org:service:RenderingControl:") {
             rc = control;
         }
     }
@@ -574,6 +576,24 @@ mod tests {
             "http://192.168.1.30:1400/MediaRenderer/RenderingControl/Control"
         );
         assert_eq!(sp.id, "uuid:RINCON_000E58A9B7A401400");
+    }
+
+    #[test]
+    fn group_rendering_control_does_not_replace_rendering_control() {
+        let xml = DESC.replace(
+            "</serviceList>",
+            r#"  <service>
+            <serviceType>urn:schemas-upnp-org:service:GroupRenderingControl:1</serviceType>
+            <controlURL>/MediaRenderer/GroupRenderingControl/Control</controlURL>
+          </service>
+        </serviceList>"#,
+        );
+        let sp =
+            parse_description("http://192.168.1.30:1400/xml/device_description.xml", &xml).unwrap();
+        assert_eq!(
+            sp.rc_control,
+            "http://192.168.1.30:1400/MediaRenderer/RenderingControl/Control"
+        );
     }
 
     #[test]
