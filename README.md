@@ -11,7 +11,7 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
 
 - **Finds Sonos players** on your network automatically (SSDP) and lists each room in the sidebar.
 - **Builds a library** from your Music folder, from files and folders you add or drop on the
-  window, or from YouTube links, playlists and searches (cached locally via `yt-dlp`).
+  window, or from YouTube links, playlists and searches (zero manual setup — cached locally).
 - **Plays on Sonos**: Rustonos embeds a small HTTP media server, gives the speaker a local URL for
   each track and drives playback over UPnP AVTransport and RenderingControl.
 - **Controls the speaker**: play/pause, previous/next, seek, volume, and the Sonos queue, with
@@ -49,8 +49,8 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
 2. Open **Library**. Rustonos scans your Music folder at launch. Press **Add music** to pick audio
    files, drag files and folders onto the window from Explorer, or press **YouTube** to paste a
    YouTube link, playlist (up to 25 tracks) or search query. MP3, FLAC, M4A/AAC, WAV, AIFF,
-   OGG/Opus and WMA are included. YouTube imports require `yt-dlp`
-   (`winget install yt-dlp.yt-dlp`).
+   OGG/Opus and WMA are included. Rustonos downloads its own standalone `yt-dlp` binary into its
+   local app data folder on first use — nothing to install manually.
 3. **Click a track** to play it. The tracks visible in the library (respecting the search field)
    become the Sonos queue, starting at that track. Libraries larger than 150 tracks are queued as a
    150-track window around the chosen track so playback starts quickly.
@@ -89,8 +89,8 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
 ## Limits
 
 - No Spotify (DRM prevents direct UPnP streaming), AirPlay, line-in, grouping, or Sonos cloud
-  features. YouTube links require `yt-dlp` installed locally (and `ffmpeg` only if a video lacks a
-  Sonos-compatible audio stream).
+  features. YouTube requires an internet connection on first use so Rustonos can fetch its built-in
+  `yt-dlp` engine (and `ffmpeg` only if a video lacks a Sonos-compatible audio stream).
 - The PC running Rustonos must stay awake and on the same network as the speakers; a VPN or a
   guest-isolated Wi-Fi network will block discovery or streaming.
 - Format support depends on the speaker (Sonos does not play every WMA/AIFF variant).
@@ -122,7 +122,7 @@ Source layout:
 | `src/main.rs` | Rune app spec, scenes, shortcuts wiring |
 | `src/model.rs` | `Speaker`, `Track`, `Playback`, `Tab`, helpers |
 | `src/library.rs` | Folder walking and tag reading with `lofty` |
-| `src/sources.rs` | YouTube link/playlist/search import via `yt-dlp` with local metadata sidecars |
+| `src/sources.rs` | YouTube link/playlist/search import (auto-bootstraps `yt-dlp` over HTTPS) with local metadata sidecars |
 | `src/server.rs` | Embedded HTTP media server with Range/DLNA support |
 | `src/sonos.rs` | SSDP discovery, description parsing, SOAP calls, DIDL |
 | `src/app.rs` | State, background jobs, commands, 1 Hz polling |
