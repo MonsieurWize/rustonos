@@ -19,7 +19,7 @@ pub fn is_audio(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The user's Music folder, then the home folder, whichever exist.
+/// The user's Music folder, then the home folder, plus the online-source cache, whichever exist.
 pub fn default_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(dir) = dirs::audio_dir() {
@@ -29,6 +29,11 @@ pub fn default_roots() -> Vec<PathBuf> {
         let music = home.join("Music");
         if music.is_dir() && !roots.contains(&music) {
             roots.push(music);
+        }
+    }
+    if let Some(cache) = crate::sources::cache_dir() {
+        if cache.is_dir() && !roots.contains(&cache) {
+            roots.push(cache);
         }
     }
     roots
@@ -144,7 +149,7 @@ pub fn track_from_path(path: &Path) -> Track {
         }
     }
 
-    Track {
+    let mut track = Track {
         id,
         path: path.to_path_buf(),
         title,
@@ -152,7 +157,9 @@ pub fn track_from_path(path: &Path) -> Track {
         album,
         secs,
         ext,
-    }
+    };
+    crate::sources::apply_sidecar(&mut track);
+    track
 }
 
 struct Tags {

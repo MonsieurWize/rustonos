@@ -11,6 +11,7 @@ use crate::library;
 use crate::model::{Playback, Speaker, Tab, Track, hash_str};
 use crate::server::MediaServer;
 use crate::sonos;
+use crate::sources;
 
 pub struct State {
     pub handle: AppHandle<State>,
@@ -33,6 +34,12 @@ pub struct State {
     pub visible: Vec<usize>,
     pub visible_keys: Vec<String>,
     pub importing: bool,
+
+    // Online sources (YouTube via yt-dlp).
+    pub source_open: bool,
+    pub source_query: TextEdit,
+    pub source_busy: bool,
+    pub source_error: Option<String>,
 
     // Playback.
     pub playback: Playback,
@@ -80,6 +87,10 @@ impl State {
             visible: Vec::new(),
             visible_keys: Vec::new(),
             importing: false,
+            source_open: false,
+            source_query: TextEdit::new(""),
+            source_busy: false,
+            source_error: None,
             playback: Playback::default(),
             queue: Vec::new(),
             current: None,
@@ -567,6 +578,83 @@ pub fn import_paths(s: &mut State, paths: Vec<PathBuf>) {
     }
 }
 
+pub fn toggle_source_panel(s: &mut State) {
+    s.source_open = !s.source_open;
+    if s.source_open {
+        s.source_error = None;
+    }
+}
+
+pub fn close_source_panel(s: &mut State) {
+    s.source_open = false;
+    s.source_error = None;
+}
+
+/// Fetches a YouTube URL, playlist or search query via `yt-dlp` and adds it to the library.
+pub fn submit_source(s: &mut State) {
+    if s.source_busy {
+        return;
+    }
+    let raw = s.source_query.text.trim().to_string();
+    match sources::classify(&raw) {
+        sources::SourceQuery::Empty => {
+            s.source_error = Some("Enter a YouTube URL or search query.".into());
+            return;
+        }
+        sources::SourceQuery::Spotify => {
+            s.source_error = Some(
+                "Spotify streams are DRM-protected. Paste the artist and title to search YouTube instead."
+                    .into(),
+            );
+            return;
+        }
+        sources::SourceQuery::YouTube { .. } | sources::SourceQuery::Search { .. } => {}
+    }
+
+    s.source_busy = true;
+    s.source_error = None;
+    let handle = s.handle.clone();
+    let spawned = task::spawn("fetch source", move || {
+        let result = sources::fetch(&raw);
+        handle.update(move |s: &mut State, tx: &mut Tx| {
+            s.source_busy = false;
+            match result {
+                Ok(found) => {
+                    if let Some(server) = &s.server {
+                        server.register(&found);
+                    }
+                    let mut added = 0usize;
+                    for track in found {
+                        if !s.library.iter().any(|t| t.id == track.id) {
+                            s.library.push(track);
+                            added += 1;
+                        }
+                    }
+                    library::sort(&mut s.library);
+                    s.rebuild_visible();
+                    s.source_query.text.clear();
+                    s.source_error = None;
+                    if added == 0 {
+                        s.toast("Track is already in the library.");
+                    } else if added == 1 {
+                        s.toast("Added 1 YouTube track to the library.");
+                    } else {
+                        s.toast(format!("Added {added} YouTube tracks to the library."));
+                    }
+                }
+                Err(err) => {
+                    s.source_error = Some(err);
+                }
+            }
+            tx.request_poll();
+        });
+    });
+    if let Err(err) = spawned {
+        s.source_busy = false;
+        s.source_error = Some(format!("Could not start yt-dlp: {err}"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Display helpers
 // ---------------------------------------------------------------------------
@@ -781,6 +869,11 @@ impl State {
         if kind == "importing" {
             self.tab = Tab::Library;
             self.importing = true;
+        }
+        if kind == "source" {
+            self.tab = Tab::Library;
+            self.source_open = true;
+            self.source_query.text = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into();
         }
         if kind == "drop" {
             self.drop_hover = true;
