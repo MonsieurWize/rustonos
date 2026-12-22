@@ -72,7 +72,11 @@ impl Config {
     fn stream_url(&self, song_id: &str) -> String {
         self.endpoint(
             "stream",
-            &[("id", song_id.to_string()), ("format", "raw".into())],
+            &[
+                ("id", song_id.to_string()),
+                ("format", "raw".into()),
+                ("estimateContentLength", "true".into()),
+            ],
         )
     }
 }
@@ -513,6 +517,7 @@ mod tests {
         assert!(stream.starts_with("https://music.example.test/rest/stream.view?"));
         assert!(stream.contains("id=song-1"));
         assert!(stream.contains("format=raw"));
+        assert!(stream.contains("estimateContentLength=true"));
         let cover = config.endpoint(
             "getCoverArt",
             &[("id", "cover-9".into()), ("size", "400".into())],

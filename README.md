@@ -110,7 +110,9 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
 - **Media server**: an embedded `tiny_http` server bound on a random port serves
   `/media/<id>.<ext>` with byte-range support, `206 Partial Content` and DLNA headers so Sonos can
   stream and seek. URLs use the selected network card's IPv4 address. Navidrome tracks are proxied
-  from the Subsonic `stream` endpoint through the same server, forwarding `Range` requests.
+  from the Subsonic `stream` endpoint through the same server, forwarding `Range` requests and
+  requesting an estimated length for transcoded streams. Chunked responses without a length are
+  buffered to a temporary file so Sonos receives accurate lengths and ranges.
 - **Navidrome**: the Subsonic XML API (`ping`, `search3` with an album-list fallback,
   `getRandomSongs`, `getCoverArt`) is called over HTTP or HTTPS (rustls) with salted MD5 token
   authentication, so the password never appears in a URL. Cover art is fetched in background tasks

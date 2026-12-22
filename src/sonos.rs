@@ -557,7 +557,7 @@ fn didl(track: &Track, url: &str) -> String {
          <item id=\"rustonos-{}\" parentID=\"0\" restricted=\"1\">\
          <dc:title>{}</dc:title><dc:creator>{}</dc:creator><upnp:artist>{}</upnp:artist><upnp:album>{}</upnp:album>\
          <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
-         <res protocolInfo=\"http-get:*:{mime}:*\" duration=\"{duration}\">{}</res>\
+         <res protocolInfo=\"http-get:*:{mime}:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000\" duration=\"{duration}\">{}</res>\
          </item></DIDL-Lite>",
         track.id,
         escape_xml(&track.title),
@@ -753,6 +753,11 @@ mod tests {
         assert_eq!(artist, "A <B>");
         assert_eq!(album, "LP");
         assert!(xml.contains("duration=\"0:03:01\""));
+        assert!(
+            xml.contains(
+                "protocolInfo=\"http-get:*:audio/mpeg:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000\""
+            )
+        );
     }
 
     #[test]

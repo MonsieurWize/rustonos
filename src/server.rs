@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -184,7 +185,7 @@ fn handle(request: tiny_http::Request, files: &Mutex<HashMap<u64, MediaEntry>>) 
         .map(|h| h.value.as_str().trim().to_string());
     match entry {
         MediaEntry::Local { path: file_path, ext } => {
-            serve_local(request, &file_path, &ext, head, range)
+            serve_local(request, &file_path, content_type(&ext), head, range)
         }
         MediaEntry::Remote { url, ext } => {
             serve_remote(request, &url, &ext, head, range)
@@ -195,7 +196,7 @@ fn handle(request: tiny_http::Request, files: &Mutex<HashMap<u64, MediaEntry>>) 
 fn serve_local(
     request: tiny_http::Request,
     file_path: &PathBuf,
-    ext: &str,
+    mime: &str,
     head: bool,
     range: Option<String>,
 ) {
@@ -209,7 +210,6 @@ fn serve_local(
         return;
     }
 
-    let mime = content_type(ext).to_string();
     let (status, start, len) = match range.as_deref().and_then(|r| parse_range(r, total)) {
         Some((start, len)) => (206u16, start, len),
         None if range.is_some() => {
@@ -229,7 +229,7 @@ fn serve_local(
             headers.push(h);
         }
     };
-    push(b"Content-Type", mime);
+    push(b"Content-Type", mime.to_string());
     push(b"Accept-Ranges", "bytes".into());
     if status == 206 {
         push(
@@ -252,7 +252,8 @@ fn serve_local(
             std::io::empty(),
             Some(len as usize),
             None,
-        );
+        )
+        .with_chunked_threshold(usize::MAX);
         let _ = request.respond(response);
         return;
     }
@@ -272,7 +273,8 @@ fn serve_local(
         reader,
         Some(len as usize),
         None,
-    );
+    )
+    .with_chunked_threshold(usize::MAX);
     let _ = request.respond(response);
 }
 
@@ -281,6 +283,51 @@ fn remote_agent() -> ureq_tls::Agent {
     AGENT
         .get_or_init(|| crate::http::agent(None, Some(Duration::from_secs(30))))
         .clone()
+}
+
+fn response_header<B>(response: &ureq_tls::http::Response<B>, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+}
+
+struct TempPath(PathBuf);
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Buffers a response whose origin did not provide a length. The file is closed before it is
+/// returned, so `serve_local` can reopen it and `TempPath` can remove it afterwards.
+fn spool_remote<R: Read>(mut reader: R) -> Result<TempPath, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "rustonos-remote-{}-{nanos}-{count}.tmp",
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), String> {
+        let mut file = File::create(&path)
+            .map_err(|err| format!("could not create temporary media file: {err}"))?;
+        std::io::copy(&mut reader, &mut file)
+            .map_err(|err| format!("could not buffer remote media: {err}"))?;
+        file.flush()
+            .map_err(|err| format!("could not flush temporary media file: {err}"))?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(TempPath(path))
 }
 
 /// Streams a Navidrome track through this PC, forwarding Range requests so Sonos can seek.
@@ -292,7 +339,7 @@ fn serve_remote(
     range: Option<String>,
 ) {
     let agent = remote_agent();
-    let mut call = agent.get(url);
+    let mut call = if head { agent.head(url) } else { agent.get(url) };
     if let Some(range) = range.as_deref() {
         call = call.header("Range", range);
     }
@@ -310,28 +357,59 @@ fn serve_remote(
         let _ = request.respond(Response::empty(StatusCode(status)));
         return;
     }
-    let header_text = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.trim().to_string())
-    };
-    let Some(len) = header_text("content-length")
+
+    let known_len = response_header(&response, "content-length")
         .and_then(|value| value.parse::<usize>().ok())
-    else {
-        let _ = request.respond(Response::empty(StatusCode(502)));
+        .filter(|len| *len > 0);
+    let mime = response_header(&response, "content-type")
+        .unwrap_or_else(|| content_type(ext).to_string());
+    let Some(len) = known_len else {
+        // Navidrome can use chunked transfer encoding for transcoded tracks. Fetch a complete
+        // representation without Range when needed, then let the local file server provide
+        // accurate lengths and ranges instead of forwarding an unusable streaming response.
+        logging::push("Remote media omitted Content-Length; buffering track");
+        let full_response = if head || range.is_some() {
+            drop(response);
+            match agent.get(url).call() {
+                Ok(response) => response,
+                Err(_) => {
+                    logging::push("Remote media stream could not connect while buffering");
+                    let _ = request.respond(Response::empty(StatusCode(502)));
+                    return;
+                }
+            }
+        } else {
+            response
+        };
+        let full_status = full_response.status().as_u16();
+        if full_status != 200 {
+            logging::push(format!(
+                "Remote media returned HTTP {full_status} while buffering"
+            ));
+            let _ = request.respond(Response::empty(StatusCode(full_status)));
+            return;
+        }
+        let full_mime = response_header(&full_response, "content-type").unwrap_or(mime);
+        let temp = match spool_remote(full_response.into_body().into_reader()) {
+            Ok(temp) => temp,
+            Err(err) => {
+                logging::push(format!("Remote media could not be buffered: {err}"));
+                let _ = request.respond(Response::empty(StatusCode(502)));
+                return;
+            }
+        };
+        serve_local(request, &temp.0, &full_mime, head, range);
         return;
     };
-    let content_range = header_text("content-range");
 
+    let content_range = response_header(&response, "content-range");
     let mut headers = Vec::new();
     let mut push = |name: &[u8], value: String| {
         if let Ok(h) = Header::from_bytes(name, value) {
             headers.push(h);
         }
     };
-    push(b"Content-Type", content_type(ext).to_string());
+    push(b"Content-Type", mime);
     push(b"Accept-Ranges", "bytes".into());
     if let Some(content_range) = content_range {
         push(b"Content-Range", content_range);
@@ -350,13 +428,15 @@ fn serve_remote(
             std::io::empty(),
             Some(len),
             None,
-        );
+        )
+        .with_chunked_threshold(usize::MAX);
         let _ = request.respond(out);
         return;
     }
 
     let reader = response.into_body().into_reader();
-    let out = Response::new(StatusCode(status), headers, reader, Some(len), None);
+    let out = Response::new(StatusCode(status), headers, reader, Some(len), None)
+        .with_chunked_threshold(usize::MAX);
     let _ = request.respond(out);
 }
 
@@ -595,7 +675,7 @@ mod http_tests {
     fn serves_full_and_ranged_audio_with_dlna_headers() {
         let server = MediaServer::start().unwrap();
         let path = std::env::temp_dir().join(format!("rustonos-test-{}.mp3", std::process::id()));
-        let bytes: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let track = Track {
             id: 4242,
@@ -618,12 +698,28 @@ mod http_tests {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(lower.contains("content-type: audio/mpeg"), "{head}");
         assert!(lower.contains("accept-ranges: bytes"), "{head}");
-        assert!(lower.contains("content-length: 1000"), "{head}");
+        assert!(lower.contains("content-length: 100000"), "{head}");
+        assert!(!lower.contains("transfer-encoding: chunked"), "{head}");
         assert!(lower.contains("dlna.org_op=01"), "{head}");
         assert_eq!(
             lower.matches("content-length:").count(),
             1,
             "one length header: {head}"
+        );
+
+        let full = request(
+            server.port,
+            "GET /media/4242.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let full_lower = full.to_ascii_lowercase();
+        assert!(full.starts_with("HTTP/1.1 200"), "{full}");
+        assert!(
+            full_lower.contains("content-length: 100000\r\n"),
+            "{full}"
+        );
+        assert!(
+            !full_lower.contains("transfer-encoding: chunked"),
+            "{full}"
         );
 
         let part = request(
@@ -632,8 +728,9 @@ mod http_tests {
         );
         assert!(part.starts_with("HTTP/1.1 206"), "{part}");
         let lower = part.to_ascii_lowercase();
-        assert!(lower.contains("content-range: bytes 10-19/1000"), "{part}");
+        assert!(lower.contains("content-range: bytes 10-19/100000"), "{part}");
         assert!(lower.contains("content-length: 10\r\n"), "{part}");
+        assert!(!lower.contains("transfer-encoding: chunked"), "{part}");
         let body = &part.as_bytes()[part.as_bytes().len() - 10..];
         assert_eq!(body, &bytes[10..20]);
 
@@ -653,7 +750,7 @@ mod http_tests {
             .to_ip()
             .map(|addr| addr.port())
             .unwrap();
-        let bytes: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         let origin_bytes = bytes.clone();
         let origin_thread = std::thread::spawn(move || {
             for request in origin.incoming_requests().take(1) {
@@ -670,7 +767,7 @@ mod http_tests {
                 let mut response = response;
                 if ranged {
                     response.add_header(
-                        Header::from_bytes(&b"Content-Range"[..], "bytes 10-19/1000").unwrap(),
+                        Header::from_bytes(&b"Content-Range"[..], "bytes 10-19/100000").unwrap(),
                     );
                 }
                 request.respond(response).unwrap();
@@ -700,10 +797,171 @@ mod http_tests {
         origin_thread.join().unwrap();
         assert!(part.starts_with("HTTP/1.1 206"), "{part}");
         let lower = part.to_ascii_lowercase();
-        assert!(lower.contains("content-range: bytes 10-19/1000"), "{part}");
+        assert!(lower.contains("content-range: bytes 10-19/100000"), "{part}");
         assert!(lower.contains("content-length: 10\r\n"), "{part}");
+        assert!(!lower.contains("transfer-encoding: chunked"), "{part}");
         let body = &part.as_bytes()[part.as_bytes().len() - 10..];
         assert_eq!(body, &bytes[10..20]);
+    }
+
+    #[test]
+    fn proxies_remote_head_using_head() {
+        let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let origin_port = origin
+            .server_addr()
+            .to_ip()
+            .map(|addr| addr.port())
+            .unwrap();
+        let origin_thread = std::thread::spawn(move || {
+            let request = origin.incoming_requests().next().unwrap();
+            let is_head = request.method() == &Method::Head;
+            request
+                .respond(tiny_http::Response::from_data(vec![0u8; 32]))
+                .unwrap();
+            is_head
+        });
+
+        let server = MediaServer::start().unwrap();
+        let track = Track {
+            id: 5353,
+            path: "navidrome:5353".into(),
+            title: "Remote".into(),
+            artist: "Test".into(),
+            album: "Test".into(),
+            secs: 1,
+            ext: "mp3".into(),
+            cover_id: None,
+            remote_url: Some(format!(
+                "http://127.0.0.1:{origin_port}/stream?id=5353"
+            )),
+        };
+        server.register(std::slice::from_ref(&track));
+
+        let head = request(
+            server.port,
+            "HEAD /media/5353.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(origin_thread.join().unwrap(), "proxy must forward HEAD");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("content-length: 32"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn buffers_chunked_remote_track_with_known_length() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = listener.local_addr().unwrap().port();
+        let origin_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line).unwrap();
+                if read == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                )
+                .unwrap();
+        });
+
+        let server = MediaServer::start().unwrap();
+        let track = Track {
+            id: 5454,
+            path: "navidrome:5454".into(),
+            title: "Remote".into(),
+            artist: "Test".into(),
+            album: "Test".into(),
+            secs: 1,
+            ext: "mp3".into(),
+            cover_id: None,
+            remote_url: Some(format!(
+                "http://127.0.0.1:{origin_port}/stream?id=5454"
+            )),
+        };
+        server.register(std::slice::from_ref(&track));
+
+        let response = request(
+            server.port,
+            "GET /media/5454.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        origin_thread.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let lower = response.to_ascii_lowercase();
+        assert!(lower.contains("content-length: 11\r\n"), "{response}");
+        assert!(!lower.contains("transfer-encoding: chunked"), "{response}");
+        assert!(response.ends_with("hello world"), "{response}");
+    }
+
+    #[test]
+    fn buffers_chunked_remote_head_then_get() {
+        let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let origin_port = origin
+            .server_addr()
+            .to_ip()
+            .map(|addr| addr.port())
+            .unwrap();
+        let origin_thread = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for request in origin.incoming_requests().take(2) {
+                requests.push((
+                    request.method() == &Method::Head,
+                    request.headers().iter().any(|header| {
+                        header.field.equiv("Range")
+                    }),
+                ));
+                let response = tiny_http::Response::new(
+                    StatusCode(200),
+                    vec![Header::from_bytes(
+                        &b"Content-Type"[..],
+                        &b"audio/mpeg"[..],
+                    )
+                    .unwrap()],
+                    std::io::Cursor::new(b"hello world".to_vec()),
+                    None,
+                    None,
+                );
+                request.respond(response).unwrap();
+            }
+            requests
+        });
+
+        let server = MediaServer::start().unwrap();
+        let track = Track {
+            id: 5455,
+            path: "navidrome:5455".into(),
+            title: "Remote".into(),
+            artist: "Test".into(),
+            album: "Test".into(),
+            secs: 1,
+            ext: "mp3".into(),
+            cover_id: None,
+            remote_url: Some(format!(
+                "http://127.0.0.1:{origin_port}/stream?id=5455"
+            )),
+        };
+        server.register(std::slice::from_ref(&track));
+
+        let head = request(
+            server.port,
+            "HEAD /media/5455.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(
+            origin_thread.join().unwrap(),
+            vec![(true, false), (false, false)]
+        );
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("content-length: 11\r\n"),
+            "{head}"
+        );
+        assert!(!head.ends_with("hello world"), "{head}");
     }
 
     #[test]
