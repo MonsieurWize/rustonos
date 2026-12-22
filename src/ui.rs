@@ -7,6 +7,8 @@ use rune::{
     Shape, SurfaceFit, TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
 };
 
+use rune_kit::{ScrollBar, ScrollBarStyle};
+
 use crate::app::{self, Showing, State};
 use crate::logging;
 use crate::model::{Tab, Track, clock, hash_str};
@@ -1569,6 +1571,11 @@ fn library(s: &State, p: &Palette) -> El {
                                 app::request_visible_covers(s, range);
                                 false
                             }),
+                    )
+                    .scroll_bar_styled(
+                        ScrollBarStyle::native(p.faint, p.muted)
+                            .inside()
+                            .always_visible(),
                     ),
             )
     };
