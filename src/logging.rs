@@ -1,7 +1,9 @@
 //! Recent activity for the in-app Logs page and an append-only file for diagnostics.
 
 use std::collections::VecDeque;
+#[cfg(not(test))]
 use std::fs::{File, OpenOptions};
+#[cfg(not(test))]
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
