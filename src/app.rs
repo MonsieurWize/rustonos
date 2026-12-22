@@ -114,12 +114,29 @@ impl Restore {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueActionContext {
+    pub track_id: u64,
+    pub speaker_id: String,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackContextMenu {
     pub track_id: u64,
     pub point: PointerPress,
     speaker_id: String,
     generation: u64,
+}
+
+impl TrackContextMenu {
+    pub fn action_context(&self) -> QueueActionContext {
+        QueueActionContext {
+            track_id: self.track_id,
+            speaker_id: self.speaker_id.clone(),
+            generation: self.generation,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,8 +148,22 @@ pub enum QueueAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueuePlanKind {
     Existing,
-    Direct,
     Empty,
+}
+
+#[derive(Clone, Debug)]
+struct QueuePlanCore {
+    speaker_id: String,
+    generation: u64,
+    kind: QueuePlanKind,
+    selected: Track,
+    current: Option<Track>,
+    action: QueueAction,
+    expected_track_no: u32,
+    expected_first: u32,
+    expected_length: u32,
+    after: Vec<Track>,
+    current_after: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +173,6 @@ struct QueueEditPlan {
     kind: QueuePlanKind,
     selected: Track,
     current: Option<Track>,
-    current_url: Option<String>,
     selected_url: String,
     action: QueueAction,
     expected_track_no: u32,
@@ -494,9 +524,28 @@ pub fn setup(s: &mut State, waker: Waker) {
     }
 }
 
+fn apply_restored_track(
+    queue: &mut Vec<Track>,
+    current: &mut Option<usize>,
+    now_track: &mut Option<Track>,
+    queue_mirror_valid: &mut bool,
+    needs_rebind: &mut bool,
+    track: Track,
+) {
+    // The restored track is metadata for Now Playing, not a complete editable Sonos queue.
+    queue.clear();
+    *current = None;
+    *now_track = Some(track);
+    *queue_mirror_valid = false;
+    *needs_rebind = true;
+}
+
 fn restore_last_track(s: &mut State) {
     let empty_queue = s.queue.is_empty() && s.now_track.is_none() && !s.desktop_enabled;
-    if s.playback.transport != TransportKind::Direct {
+    if !matches!(
+        s.playback.transport,
+        TransportKind::Direct | TransportKind::SonosQueue
+    ) {
         return;
     }
     let Some(speaker) = s.active_speaker().cloned() else {
@@ -512,13 +561,22 @@ fn restore_last_track(s: &mut State) {
     if let Some(server) = &s.server {
         server.register(std::slice::from_ref(&track));
     }
-    s.queue = vec![track.clone()];
-    s.current = Some(0);
-    s.now_track = Some(track.clone());
-    s.queue_mirror_valid = true;
-    s.restore.needs_rebind = true;
+    apply_restored_track(
+        &mut s.queue,
+        &mut s.current,
+        &mut s.now_track,
+        &mut s.queue_mirror_valid,
+        &mut s.restore.needs_rebind,
+        track.clone(),
+    );
     s.request_covers(std::slice::from_ref(&track));
     logging::push(format!("Restored last track: {}", track.title));
+}
+
+pub fn is_restored_track(s: &State) -> bool {
+    s.restore.needs_rebind
+        && s.restore.status == RestoreStatus::Matching
+        && s.now_track.is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,6 +645,20 @@ fn playback_changed_externally(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectMirrorOutcome {
+    AdoptOneTrack,
+    Invalidate,
+}
+
+fn reconcile_direct_mirror(queue: &[Track], playback: &Playback) -> DirectMirrorOutcome {
+    if queue.len() == 1 && playback.rustonos_track_id == Some(queue[0].id) {
+        DirectMirrorOutcome::AdoptOneTrack
+    } else {
+        DirectMirrorOutcome::Invalidate
+    }
+}
+
 fn reconcile_queue_status(s: &mut State, playback: &Playback) {
     match playback.transport {
         TransportKind::SonosQueue => {
@@ -609,22 +681,18 @@ fn reconcile_queue_status(s: &mut State, playback: &Playback) {
             if !s.queue_mirror_valid {
                 return;
             }
-            let owned = playback.rustonos_track_id.and_then(|track_id| {
-                s.queue
-                    .iter()
-                    .position(|track| track.id == track_id)
-                    .map(|index| (index, s.queue[index].clone()))
-            });
-            if let Some((_, track)) = owned {
-                s.queue = vec![track.clone()];
-                s.current = Some(0);
-                s.now_track = Some(track);
-            } else if playback.has_track() {
-                s.queue_mirror_valid = false;
-                s.queue.clear();
-                s.current = None;
-                s.now_track = None;
-                s.track_menu = None;
+            match reconcile_direct_mirror(&s.queue, playback) {
+                DirectMirrorOutcome::AdoptOneTrack => {
+                    s.current = Some(0);
+                    s.now_track = Some(s.queue[0].clone());
+                }
+                DirectMirrorOutcome::Invalidate => {
+                    s.queue_mirror_valid = false;
+                    s.queue.clear();
+                    s.current = None;
+                    s.now_track = None;
+                    s.track_menu = None;
+                }
             }
         }
         TransportKind::Unknown => {}
@@ -1069,6 +1137,8 @@ where
     let closing = Arc::clone(&s.close_requested);
     let update_closing = Arc::clone(&closing);
     let commands = Arc::clone(&s.commands);
+    // Drop a status answer requested before this mutation so it cannot land afterward.
+    s.status.cancel();
     s.commands.start();
     s.pending += 1;
     let spawned = task::spawn(label, move || {
@@ -1157,41 +1227,43 @@ fn build_queue_plan(
     selected: Track,
     action: QueueAction,
 ) -> Result<(QueuePlanKind, Vec<Track>, Option<usize>, usize), String> {
-    let active = current.is_some()
-        && matches!(playback.state.as_str(), "PLAYING" | "PAUSED_PLAYBACK");
-    let stopped = current.is_some() && playback.state == "STOPPED";
-    let (kind, after, current_after, expected_first) = if active {
-        let (index, track) = current.ok_or_else(|| "Open the track menu again.".to_string())?;
-        match playback.transport {
-            TransportKind::SonosQueue => {
-                if playback.track_no == 0 || playback.track_no as usize != index + 1 {
-                    return Err("The speaker queue changed. Open the track menu again.".into());
-                }
-                let insert_at = match action {
-                    QueueAction::End => queue.len(),
-                    QueueAction::Next => index + 1,
-                };
-                let mut after = queue.to_vec();
-                after.insert(insert_at, selected);
-                (QueuePlanKind::Existing, after, Some(index), insert_at + 1)
+    let (kind, after, current_after, expected_first) = match playback.transport {
+        TransportKind::SonosQueue => {
+            let (index, _) = current.ok_or_else(|| {
+                "The speaker queue is not synchronized. Play a track from the library first."
+                    .to_string()
+            })?;
+            if playback.track_no == 0 || playback.track_no as usize != index + 1 {
+                return Err("The speaker queue changed. Open the track menu again.".into());
             }
-            TransportKind::Direct => {
-                if queue.len() != 1 {
-                    return Err("The direct playback changed. Open the track menu again.".into());
-                }
-                (QueuePlanKind::Direct, vec![track, selected], Some(0), 2)
-            }
-            TransportKind::Unknown => {
-                return Err("Waiting for the speaker status. Try again shortly.".into());
-            }
+            let insert_at = match action {
+                QueueAction::End => queue.len(),
+                QueueAction::Next => index + 1,
+            };
+            let mut after = queue.to_vec();
+            after.insert(insert_at, selected);
+            (QueuePlanKind::Existing, after, Some(index), insert_at + 1)
         }
-    } else {
-        if !stopped
-            && (current.is_some() || !queue.is_empty() || playback.rustonos_track_id.is_some())
-        {
-            return Err("The speaker queue is not synchronized. Play a track first.".into());
+        TransportKind::Direct => {
+            if current.is_some()
+                || !queue.is_empty()
+                || playback.rustonos_track_id.is_some()
+                || playback.has_track()
+                || matches!(
+                    playback.state.as_str(),
+                    "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING"
+                )
+            {
+                return Err(
+                    "Queue editing is unavailable for direct playback. Play a track from Rustonos to start a Sonos queue."
+                        .into(),
+                );
+            }
+            (QueuePlanKind::Empty, vec![selected], Some(0), 1)
         }
-        (QueuePlanKind::Empty, vec![selected], Some(0), 1)
+        TransportKind::Unknown => {
+            return Err("Waiting for the speaker status. Try again shortly.".into());
+        }
     };
     if after.len() > MAX_QUEUE {
         return Err(format!("Queue is full ({MAX_QUEUE} tracks)."));
@@ -1199,9 +1271,53 @@ fn build_queue_plan(
     Ok((kind, after, current_after, expected_first))
 }
 
+fn plan_queue_action_core(
+    context: &QueueActionContext,
+    active_speaker_id: Option<&str>,
+    generation: u64,
+    library: &[Track],
+    queue: &[Track],
+    current: Option<(usize, Track)>,
+    playback: &Playback,
+    action: QueueAction,
+) -> Result<QueuePlanCore, String> {
+    let speaker_id = active_speaker_id
+        .ok_or_else(|| "Select a Sonos speaker first.".to_string())?;
+    if speaker_id != context.speaker_id || generation != context.generation {
+        return Err("The speaker or playback changed. Open the track menu again.".into());
+    }
+    let selected = library
+        .iter()
+        .find(|track| track.id == context.track_id)
+        .cloned()
+        .ok_or_else(|| "This track is no longer in the library.".to_string())?;
+    let (kind, after, current_after, expected_first) =
+        build_queue_plan(queue, current.clone(), playback, selected.clone(), action)?;
+    let (current_track, expected_track_no) = match kind {
+        QueuePlanKind::Existing => {
+            let (_, track) = current.ok_or_else(|| "Open the track menu again.".to_string())?;
+            (Some(track), playback.track_no)
+        }
+        QueuePlanKind::Empty => (None, 0),
+    };
+    Ok(QueuePlanCore {
+        speaker_id: speaker_id.to_string(),
+        generation,
+        kind,
+        selected,
+        current: current_track,
+        action,
+        expected_track_no,
+        expected_first: expected_first as u32,
+        expected_length: after.len() as u32,
+        after,
+        current_after,
+    })
+}
+
 fn plan_queue_edit(
     s: &State,
-    track_id: u64,
+    context: &QueueActionContext,
     action: QueueAction,
 ) -> Result<QueueEditPlan, String> {
     if s.queue_edit_in_flight || s.pending > 0 {
@@ -1213,79 +1329,48 @@ fn plan_queue_edit(
     if s.server.is_none() {
         return Err("Local media server is not running. Restart Rustonos.".into());
     }
-    if s.playback.transport == TransportKind::Unknown {
-        return Err("Waiting for the speaker status. Try again shortly.".into());
-    }
-    let speaker = s
-        .active_speaker()
-        .ok_or_else(|| "Select a Sonos speaker first.".to_string())?;
-    s.track_menu
-        .as_ref()
-        .filter(|menu| {
-            menu.track_id == track_id
-                && menu.speaker_id == speaker.id
-                && menu.generation == s.playback_generation
-        })
-        .ok_or_else(|| "Open the track menu again.".to_string())?;
-    let selected = s
-        .library
-        .iter()
-        .find(|track| track.id == track_id)
-        .cloned()
-        .ok_or_else(|| "This track is no longer in the library.".to_string())?;
-    let selected_url = media_urls(s, std::slice::from_ref(&selected))
-        .and_then(|urls| urls.into_iter().next())
-        .ok_or_else(|| "Could not build the track URL.".to_string())?;
-    let current = owned_current(s);
-    let (kind, after, current_after, expected_first) = build_queue_plan(
+    let core = plan_queue_action_core(
+        context,
+        s.active_speaker().map(|speaker| speaker.id.as_str()),
+        s.playback_generation,
+        &s.library,
         &s.queue,
-        current.clone(),
+        owned_current(s),
         &s.playback,
-        selected.clone(),
         action,
     )?;
-    let (current_track, current_url, expected_track_no) = match kind {
-        QueuePlanKind::Existing | QueuePlanKind::Direct => {
-            let (_, track) = current.ok_or_else(|| "Open the track menu again.".to_string())?;
-            let url = media_urls(s, std::slice::from_ref(&track))
-                .and_then(|urls| urls.into_iter().next())
-                .ok_or_else(|| "Could not build the current track URL.".to_string())?;
-            (Some(track.clone()), Some(url), s.playback.track_no)
-        }
-        QueuePlanKind::Empty => (None, None, 0),
-    };
+    let selected_url = media_urls(s, std::slice::from_ref(&core.selected))
+        .and_then(|urls| urls.into_iter().next())
+        .ok_or_else(|| "Could not build the track URL.".to_string())?;
     Ok(QueueEditPlan {
-        speaker_id: speaker.id.clone(),
-        generation: s.playback_generation,
-        kind,
-        selected,
-        current: current_track,
-        current_url,
+        speaker_id: core.speaker_id,
+        generation: core.generation,
+        kind: core.kind,
+        selected: core.selected,
+        current: core.current,
         selected_url,
-        action,
-        expected_track_no,
-        expected_first: expected_first as u32,
-        expected_length: after.len() as u32,
-        after,
-        current_after,
+        action: core.action,
+        expected_track_no: core.expected_track_no,
+        expected_first: core.expected_first,
+        expected_length: core.expected_length,
+        after: core.after,
+        current_after: core.current_after,
     })
 }
 
-pub fn queue_action_status(s: &State, track_id: u64, action: QueueAction) -> Result<(), String> {
-    plan_queue_edit(s, track_id, action).map(|_| ())
-}
-
-#[derive(Clone, Debug)]
-enum QueueEditOutcome {
-    Added,
-    Converted(sonos::ConversionResult),
+pub fn queue_action_status(
+    s: &State,
+    context: &QueueActionContext,
+    action: QueueAction,
+) -> Result<(), String> {
+    plan_queue_edit(s, context, action).map(|_| ())
 }
 
 fn execute_queue_edit(
     speaker: &Speaker,
     plan: &QueueEditPlan,
     closing: &AtomicBool,
-) -> Result<QueueEditOutcome, sonos::QueueEditError> {
+) -> Result<(), sonos::QueueEditError> {
     match plan.kind {
         QueuePlanKind::Existing => {
             let current = plan.current.as_ref().ok_or_else(|| sonos::QueueEditError {
@@ -1306,27 +1391,7 @@ fn execute_queue_edit(
                 plan.expected_first,
                 plan.expected_length,
             )?;
-            Ok(QueueEditOutcome::Added)
-        }
-        QueuePlanKind::Direct => {
-            let current = plan.current.as_ref().ok_or_else(|| sonos::QueueEditError {
-                message: "Missing current track".into(),
-                may_have_changed: false,
-            })?;
-            let current_url = plan.current_url.as_deref().ok_or_else(|| sonos::QueueEditError {
-                message: "Missing current track URL".into(),
-                may_have_changed: false,
-            })?;
-            sonos::convert_direct_to_queue(
-                speaker,
-                current.id,
-                current,
-                current_url,
-                &plan.selected,
-                &plan.selected_url,
-                closing,
-            )
-            .map(QueueEditOutcome::Converted)
+            Ok(())
         }
         QueuePlanKind::Empty => sonos::start_queue(
             speaker,
@@ -1334,11 +1399,11 @@ fn execute_queue_edit(
             &plan.selected_url,
             closing,
         )
-        .map(|_| QueueEditOutcome::Added),
+        .map(|_| ()),
     }
 }
 
-fn apply_queue_edit(s: &mut State, plan: QueueEditPlan, outcome: QueueEditOutcome) {
+fn apply_queue_edit(s: &mut State, plan: QueueEditPlan) {
     s.playback_generation = s.playback_generation.wrapping_add(1);
     s.track_menu = None;
     s.queue_mirror_valid = true;
@@ -1347,28 +1412,11 @@ fn apply_queue_edit(s: &mut State, plan: QueueEditPlan, outcome: QueueEditOutcom
     s.playback.transport = TransportKind::SonosQueue;
     match plan.kind {
         QueuePlanKind::Existing => {
+            // The speaker added one track. Keep the current track, position and transport state.
             s.toast(match plan.action {
                 QueueAction::End => "Added to the end of the queue.",
                 QueueAction::Next => "Will play next.",
             });
-        }
-        QueuePlanKind::Direct => {
-            let QueueEditOutcome::Converted(converted) = outcome else {
-                return;
-            };
-            let Some(track) = plan.current else {
-                return;
-            };
-            s.now_track = Some(track.clone());
-            s.playback.state = converted.state;
-            s.playback.position = converted.position;
-            s.playback.track_no = 1;
-            s.playback.title = track.title;
-            s.playback.artist = track.artist;
-            s.playback.album = track.album;
-            s.playback.rustonos_track_id = Some(track.id);
-            s.seek_preview = None;
-            s.toast("Added to the queue without interrupting playback.");
         }
         QueuePlanKind::Empty => {
             let track = plan.selected;
@@ -1393,11 +1441,12 @@ fn apply_queue_edit(s: &mut State, plan: QueueEditPlan, outcome: QueueEditOutcom
     }
 }
 
-pub fn queue_track(s: &mut State, track_id: u64, action: QueueAction) {
-    let plan = match plan_queue_edit(s, track_id, action) {
+pub fn queue_track(s: &mut State, context: QueueActionContext, action: QueueAction) {
+    let plan = match plan_queue_edit(s, &context, action) {
         Ok(plan) => plan,
         Err(err) => {
             s.track_menu = None;
+            logging::push(format!("Queue action failed: {err}"));
             s.toast(err);
             return;
         }
@@ -1418,6 +1467,7 @@ pub fn queue_track(s: &mut State, track_id: u64, action: QueueAction) {
     let update_closing = Arc::clone(&closing);
     let commands = Arc::clone(&s.commands);
     let worker_plan = plan.clone();
+    s.status.cancel();
     s.commands.start();
     s.pending += 1;
     s.queue_edit_in_flight = true;
@@ -1445,7 +1495,7 @@ pub fn queue_track(s: &mut State, track_id: u64, action: QueueAction) {
                 == Some(plan.speaker_id.as_str())
                 && s.playback_generation == plan.generation;
             match result {
-                Ok(outcome) if current => apply_queue_edit(s, plan, outcome),
+                Ok(()) if current => apply_queue_edit(s, plan),
                 Ok(_) => {}
                 Err(err) => {
                     if current && err.may_have_changed {
@@ -1522,11 +1572,7 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
         volume: s.volume,
         track_no: (index + 1) as u32,
         rustonos_track_id: Some(track.id),
-        transport: if queue.len() == 1 {
-            TransportKind::Direct
-        } else {
-            TransportKind::SonosQueue
-        },
+        transport: TransportKind::SonosQueue,
     };
     s.seek_preview = None;
     s.tab = Tab::NowPlaying;
@@ -1552,7 +1598,7 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
 /// Most tracks sent to Sonos in one go: every queue entry is one SOAP round trip.
 const MAX_QUEUE: usize = 150;
 
-/// Plays only the selected library track, without replacing the Sonos queue with the visible
+/// Starts a real one-track Sonos queue for the selected library track without queuing the visible
 /// library or a window of tracks around it.
 pub fn play_from_library(s: &mut State, track_index: usize) {
     let Some(track) = s.library.get(track_index).cloned() else {
@@ -1628,13 +1674,197 @@ fn shuffle<T>(items: &mut [T]) {
     }
 }
 
-/// Plays queue entry `index`.
+fn queue_after_play(queue: &[Track], current: usize, index: usize) -> (Vec<Track>, usize, bool) {
+    if index == current {
+        (queue.to_vec(), current, false)
+    } else if index == 0 {
+        (queue.to_vec(), 0, false)
+    } else {
+        let mut after = Vec::with_capacity(queue.len());
+        after.push(queue[index].clone());
+        for (i, track) in queue.iter().enumerate() {
+            if i != index {
+                after.push(track.clone());
+            }
+        }
+        (after, 0, true)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QueueRowPlayPlan {
+    speaker_id: String,
+    generation: u64,
+    selected_index: usize,
+    selected: Track,
+    current_track_id: u64,
+    expected_track_no: u32,
+    expected_length: u32,
+    reorder: bool,
+    after: Vec<Track>,
+    current_after: usize,
+}
+
+fn plan_queue_row_play(s: &State, index: usize) -> Result<QueueRowPlayPlan, String> {
+    if s.queue_edit_in_flight || s.pending > 0 {
+        return Err("Wait for the current speaker command to finish.".into());
+    }
+    if s.desktop_enabled || s.desktop_capture.is_some() {
+        return Err("Stop PC audio before changing the queue.".into());
+    }
+    if s.playback.transport != TransportKind::SonosQueue {
+        return Err(
+            "Queue playback is only available for the active Rustonos Sonos queue. Play a track from the library first."
+                .into(),
+        );
+    }
+    if !s.queue_mirror_valid {
+        return Err("The speaker queue is not synchronized. Play a track from the library first.".into());
+    }
+    let (current_index, current_track) = owned_current(s).ok_or_else(|| {
+        "The speaker queue is not synchronized. Play a track from the library first.".to_string()
+    })?;
+    if index >= s.queue.len() {
+        return Err("This track is no longer in the queue.".into());
+    }
+    if s.playback.track_no == 0 || s.playback.track_no as usize != current_index + 1 {
+        return Err("The speaker queue changed. Try again.".into());
+    }
+    let speaker = s
+        .active_speaker()
+        .ok_or_else(|| "Select a Sonos speaker first.".to_string())?;
+    let selected = s.queue[index].clone();
+    let (after, current_after, reorder) = queue_after_play(&s.queue, current_index, index);
+    Ok(QueueRowPlayPlan {
+        speaker_id: speaker.id.clone(),
+        generation: s.playback_generation,
+        selected_index: index,
+        selected,
+        current_track_id: current_track.id,
+        expected_track_no: s.playback.track_no,
+        expected_length: s.queue.len() as u32,
+        reorder,
+        after,
+        current_after,
+    })
+}
+
+fn apply_queue_row_play(s: &mut State, plan: QueueRowPlayPlan) {
+    let room = s
+        .active_speaker()
+        .map(|speaker| speaker.room.clone())
+        .unwrap_or_else(|| "?".into());
+    s.playback_generation = s.playback_generation.wrapping_add(1);
+    s.track_menu = None;
+    s.queue_mirror_valid = true;
+    s.queue = plan.after;
+    s.current = Some(plan.current_after);
+    let track = plan.selected;
+    s.now_track = Some(track.clone());
+    s.playback.state = "PLAYING".into();
+    s.playback.title = track.title.clone();
+    s.playback.artist = track.artist.clone();
+    s.playback.album = track.album.clone();
+    s.playback.position = 0;
+    s.playback.duration = track.secs;
+    s.playback.track_no = (plan.current_after + 1) as u32;
+    s.playback.rustonos_track_id = Some(track.id);
+    s.playback.transport = TransportKind::SonosQueue;
+    s.seek_preview = None;
+    s.tab = Tab::NowPlaying;
+    s.request_covers(std::slice::from_ref(&track));
+    remember_last_track(s, track.id);
+    logging::push(format!("Play from queue on {room}: {}", track.title));
+}
+
+/// Moves a trusted queue row to the top when needed and starts it without rebuilding the queue.
 pub fn play_from_queue(s: &mut State, index: usize) {
-    let queue = s.queue.clone();
-    if index >= queue.len() {
+    if s.is_shutting_down() {
         return;
     }
-    play_queue(s, queue, index);
+    let plan = match plan_queue_row_play(s, index) {
+        Ok(plan) => plan,
+        Err(err) => {
+            logging::push(format!("Queue play failed: {err}"));
+            s.toast(err);
+            return;
+        }
+    };
+    let Some(speaker) = s.active_speaker().cloned() else {
+        return;
+    };
+    let handle = s.handle.clone();
+    let closing = Arc::clone(&s.close_requested);
+    let update_closing = Arc::clone(&closing);
+    let commands = Arc::clone(&s.commands);
+    let worker_plan = plan.clone();
+    s.status.cancel();
+    s.commands.start();
+    s.pending += 1;
+    s.queue_edit_in_flight = true;
+    s.queue_edit_generation = s.queue_edit_generation.wrapping_add(1);
+    let edit_generation = s.queue_edit_generation;
+    let spawned = task::spawn("play queued track", move || {
+        let result = if closing.load(Ordering::Acquire) {
+            Err(sonos::QueueEditError {
+                message: "application is shutting down".into(),
+                may_have_changed: false,
+            })
+        } else {
+            sonos::play_queue_track(
+                &speaker,
+                worker_plan.current_track_id,
+                worker_plan.expected_track_no,
+                worker_plan.expected_length,
+                worker_plan.selected_index,
+                worker_plan.reorder,
+                &closing,
+            )
+        };
+        commands.finish();
+        handle.update(move |s: &mut State, tx: &mut Tx| {
+            if update_closing.load(Ordering::Acquire) {
+                return;
+            }
+            s.pending = s.pending.saturating_sub(1);
+            if s.queue_edit_generation == edit_generation {
+                s.queue_edit_in_flight = false;
+            }
+            let current = s.active_speaker().map(|speaker| speaker.id.as_str())
+                == Some(plan.speaker_id.as_str())
+                && s.playback_generation == plan.generation;
+            match result {
+                Ok(()) if current => apply_queue_row_play(s, plan),
+                Ok(_) => {}
+                Err(err) => {
+                    if current && err.may_have_changed {
+                        s.queue_mirror_valid = false;
+                        s.track_menu = None;
+                    }
+                    logging::push(format!("Sonos queue play failed: {}", err.message));
+                    s.toast(format!("Queue: {}", short_error(&err.message)));
+                }
+            }
+            s.last_request = -10.0;
+            tx.request_poll();
+        });
+    });
+    if let Err(err) = spawned {
+        s.commands.finish();
+        s.pending = s.pending.saturating_sub(1);
+        s.queue_edit_in_flight = false;
+        s.toast(format!("Could not start queue command: {err}"));
+    }
+}
+
+fn restore_ready_to_rebind(playback: &Playback, restore: &Restore) -> bool {
+    !playback.is_playing()
+        && matches!(
+            playback.transport,
+            TransportKind::Direct | TransportKind::SonosQueue
+        )
+        && restore.needs_rebind
+        && restore.status == RestoreStatus::Matching
 }
 
 pub fn toggle_play(s: &mut State) {
@@ -1643,10 +1873,7 @@ pub fn toggle_play(s: &mut State) {
         return;
     }
     let playing = s.playback.is_playing();
-    let restored = !playing
-        && s.playback.transport == TransportKind::Direct
-        && s.restore.needs_rebind
-        && s.restore.status == RestoreStatus::Matching;
+    let restored = restore_ready_to_rebind(&s.playback, &s.restore);
     if restored {
         let Some(track) = s.now_track.clone() else {
             s.toast("Sync the library or Navidrome before playing this track.");
@@ -2349,7 +2576,7 @@ impl State {
                     volume: self.volume,
                     track_no: 1,
                     rustonos_track_id: Some(track.id),
-                    transport: TransportKind::Direct,
+                    transport: TransportKind::SonosQueue,
                 };
                 self.track_menu = Some(TrackContextMenu {
                     track_id: self.library[2].id,
@@ -2599,28 +2826,33 @@ mod tests {
     }
 
     #[test]
-    fn direct_plan_converts_current_and_selected_to_a_two_track_queue() {
+    fn direct_and_external_playback_disable_queue_edits() {
         let playback = active_playback(1, 1, TransportKind::Direct);
 
         for action in [QueueAction::End, QueueAction::Next] {
-            let (kind, queue, current, first) = build_queue_plan(
+            let error = build_queue_plan(
                 &[track(1)],
                 Some((0, track(1))),
                 &playback,
                 track(2),
                 action,
             )
-            .unwrap();
-            assert_eq!(kind, QueuePlanKind::Direct);
-            assert_eq!(queue.iter().map(|track| track.id).collect::<Vec<_>>(), [1, 2]);
-            assert_eq!(current, Some(0));
-            assert_eq!(first, 2);
-            assert_eq!(playback.position, 42);
+            .unwrap_err();
+            assert!(error.contains("direct playback"), "{error}");
         }
+
+        let stopped_direct = Playback {
+            state: "STOPPED".into(),
+            track_no: 1,
+            rustonos_track_id: Some(1),
+            transport: TransportKind::Direct,
+            ..Playback::default()
+        };
+        assert!(build_queue_plan(&[], None, &stopped_direct, track(2), QueueAction::End).is_err());
     }
 
     #[test]
-    fn empty_and_stopped_plans_start_a_real_one_track_queue() {
+    fn empty_idle_plan_starts_a_real_one_track_queue() {
         for playback in [
             Playback {
                 transport: TransportKind::Direct,
@@ -2628,17 +2860,13 @@ mod tests {
             },
             Playback {
                 state: "STOPPED".into(),
-                track_no: 1,
-                rustonos_track_id: Some(1),
                 transport: TransportKind::Direct,
                 ..Playback::default()
             },
         ] {
-            let current = (playback.rustonos_track_id.is_some()).then(|| (0, track(1)));
-            let existing = if current.is_some() { vec![track(1)] } else { Vec::new() };
             let (kind, queue, current, first) = build_queue_plan(
-                &existing,
-                current,
+                &[],
+                None,
                 &playback,
                 track(2),
                 QueueAction::Next,
@@ -2649,6 +2877,106 @@ mod tests {
             assert_eq!(current, Some(0));
             assert_eq!(first, 1);
         }
+    }
+
+    #[test]
+    fn stopped_sonos_queue_plan_uses_the_existing_queue() {
+        let playback = Playback {
+            state: "STOPPED".into(),
+            track_no: 1,
+            rustonos_track_id: Some(1),
+            transport: TransportKind::SonosQueue,
+            ..Playback::default()
+        };
+        let (kind, after, current, first) = build_queue_plan(
+            &[track(1), track(2)],
+            Some((0, track(1))),
+            &playback,
+            track(3),
+            QueueAction::End,
+        )
+        .unwrap();
+        assert_eq!(kind, QueuePlanKind::Existing);
+        assert_eq!(after.iter().map(|track| track.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(current, Some(0));
+        assert_eq!(first, 3);
+    }
+
+    #[test]
+    fn menu_action_still_plans_after_track_menu_is_dismissed() {
+        let context = QueueActionContext {
+            track_id: 2,
+            speaker_id: "uuid:RINCON_TEST".into(),
+            generation: 5,
+        };
+        let plan = plan_queue_action_core(
+            &context,
+            Some("uuid:RINCON_TEST"),
+            5,
+            &[track(1), track(2), track(3)],
+            &[track(1)],
+            Some((0, track(1))),
+            &active_playback(1, 1, TransportKind::SonosQueue),
+            QueueAction::End,
+        )
+        .unwrap();
+        assert_eq!(plan.selected.id, 2);
+        assert_eq!(plan.kind, QueuePlanKind::Existing);
+        assert_eq!(plan.after.iter().map(|track| track.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(plan.expected_first, 2);
+        assert_eq!(plan.expected_length, 2);
+
+        let stale = plan_queue_action_core(
+            &context,
+            Some("uuid:RINCON_TEST"),
+            6,
+            &[track(1), track(2)],
+            &[track(1)],
+            Some((0, track(1))),
+            &active_playback(1, 1, TransportKind::SonosQueue),
+            QueueAction::End,
+        )
+        .unwrap_err();
+        assert!(stale.contains("Open the track menu again"), "{stale}");
+    }
+
+    #[test]
+    fn inconsistent_direct_status_invalidates_multi_track_mirror() {
+        let multi = active_playback(1, 1, TransportKind::Direct);
+        assert_eq!(
+            reconcile_direct_mirror(&[track(1), track(2)], &multi),
+            DirectMirrorOutcome::Invalidate
+        );
+
+        let one = active_playback(1, 1, TransportKind::Direct);
+        assert_eq!(
+            reconcile_direct_mirror(&[track(1)], &one),
+            DirectMirrorOutcome::AdoptOneTrack
+        );
+    }
+
+    #[test]
+    fn queue_row_play_moves_to_top_and_handles_duplicates() {
+        let mut second_copy = track(7);
+        second_copy.title = "Second copy".into();
+        let queue = vec![track(7), track(8), second_copy];
+        let (after, current, reorder) = queue_after_play(&queue, 1, 2);
+        assert!(reorder);
+        assert_eq!(current, 0);
+        assert_eq!(after[0].title, "Second copy");
+        assert_eq!(after[1].title, "Track 7");
+        assert_eq!(after[2].id, 8);
+
+        let queue = vec![track(1), track(2), track(3)];
+        let (after, current, reorder) = queue_after_play(&queue, 2, 2);
+        assert!(!reorder);
+        assert_eq!(current, 2);
+        assert_eq!(after, queue);
+
+        let (after, current, reorder) = queue_after_play(&queue, 1, 0);
+        assert!(!reorder);
+        assert_eq!(current, 0);
+        assert_eq!(after, queue);
     }
 
     #[test]
@@ -2771,6 +3099,53 @@ mod tests {
             restore.track("uuid:RINCON_TEST", &playback(Some(42)), &tracks, true),
             Some(&tracks[0])
         );
+    }
+
+    #[test]
+    fn restore_exposes_only_last_track_without_complete_editable_queue() {
+        let mut queue = vec![track(99)];
+        let mut current = Some(0);
+        let mut now_track = None;
+        let mut mirror_valid = true;
+        let mut needs_rebind = false;
+
+        apply_restored_track(
+            &mut queue,
+            &mut current,
+            &mut now_track,
+            &mut mirror_valid,
+            &mut needs_rebind,
+            track(42),
+        );
+
+        assert!(queue.is_empty());
+        assert_eq!(current, None);
+        assert_eq!(now_track.unwrap().id, 42);
+        assert!(!mirror_valid);
+        assert!(needs_rebind);
+    }
+
+    #[test]
+    fn restored_rebind_accepts_direct_and_sonos_queue_statuses() {
+        let restore = Restore {
+            last: Some(last_track()),
+            status: RestoreStatus::Matching,
+            needs_rebind: true,
+        };
+        for transport in [TransportKind::Direct, TransportKind::SonosQueue] {
+            let playback = Playback {
+                state: "PAUSED_PLAYBACK".into(),
+                transport,
+                ..Playback::default()
+            };
+            assert!(restore_ready_to_rebind(&playback, &restore));
+        }
+        let unknown = Playback {
+            state: "PAUSED_PLAYBACK".into(),
+            transport: TransportKind::Unknown,
+            ..Playback::default()
+        };
+        assert!(!restore_ready_to_rebind(&unknown, &restore));
     }
 
     #[test]

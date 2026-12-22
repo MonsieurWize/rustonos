@@ -45,9 +45,17 @@ web stack.
   unusual (`el()`, `row!`, `col!`, `text!`, `text_input!`, `TextStyle`, `Tx`); inspect the checkout
   under `~/.cargo/git/checkouts/rune-*` when unsure.
 - Playback intentionally replaces the speaker's Sonos queue and caps one request at 150 tracks
-  (`MAX_QUEUE`), queuing a window around the selected track.
+  (`MAX_QUEUE`). Every Rustonos playback, including a single Library click, uses the real Sonos
+  queue. Add to queue / Play next against an existing queue use exactly one `AddURIToQueue`; Queue
+  row clicks move the selected track to the top with `ReorderTracksInQueue` (or just seek/play when
+  already current) instead of rebuilding the queue. Queue editing is disabled for direct/external
+  playback and restored tracks whose complete Sonos queue is unknown.
 - Status polling pauses while speaker commands are in flight (`State.pending`) so stale responses
-  cannot overwrite optimistic UI. Preserve this when changing `poll` or commands.
+  cannot overwrite optimistic UI; transport mutations also cancel `State.status` first. Preserve
+  this when changing `poll` or commands. Queue transport detection checks
+  `GetMediaInfo.CurrentURI` because `GetPositionInfo.TrackURI` can be the media URL.
+- Hardware audio buffering around queue additions is not covered by tests; localhost tests only
+  prove SOAP request sequences.
 - Sonos streams from the embedded server: the PC must stay awake, be reachable on the LAN, and be
   allowed through Windows Firewall on Private networks. VPNs and guest Wi-Fi break discovery and
   streaming. Hardware behavior is not covered by tests; only parsing and HTTP helpers are.

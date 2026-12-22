@@ -455,9 +455,11 @@ fn track_context_menu(s: &State, p: &Palette, dark: bool, overlays: &mut Vec<El>
     let Some(track) = s.library.iter().find(|track| track.id == menu.track_id) else {
         return;
     };
-    let track_id = track.id;
-    let end_error = app::queue_action_status(s, track_id, app::QueueAction::End).err();
-    let next_error = app::queue_action_status(s, track_id, app::QueueAction::Next).err();
+    let context = menu.action_context();
+    let end_error = app::queue_action_status(s, &context, app::QueueAction::End).err();
+    let next_error = app::queue_action_status(s, &context, app::QueueAction::Next).err();
+    let add_context = context.clone();
+    let next_context = context;
     let kit = menu_kit(p, dark);
     let item = |key: &'static str, label: &'static str, icon_kind: Icon, error: Option<String>| {
         let mut item = MenuItem::new(label)
@@ -475,7 +477,7 @@ fn track_context_menu(s: &State, p: &Palette, dark: bool, overlays: &mut Vec<El>
         end_error,
     )
     .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-        app::queue_track(s, track_id, app::QueueAction::End);
+        app::queue_track(s, add_context.clone(), app::QueueAction::End);
         tx.instant();
     });
     let next = item(
@@ -485,7 +487,7 @@ fn track_context_menu(s: &State, p: &Palette, dark: bool, overlays: &mut Vec<El>
         next_error,
     )
     .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-        app::queue_track(s, track_id, app::QueueAction::Next);
+        app::queue_track(s, next_context.clone(), app::QueueAction::Next);
         tx.instant();
     });
     let playlist = item("library-add-playlist", "Add to playlist", Icon::Plus, None)
@@ -1434,9 +1436,21 @@ fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
                 .color(p.muted)
                 .truncate(),
             )
-    } else if showing.from_queue && !s.queue.is_empty() {
-        if s.playback.transport == TransportKind::SonosQueue {
+    } else if showing.from_queue {
+        if !s.queue.is_empty() && s.playback.transport == TransportKind::SonosQueue {
             queue_strip(s, p)
+        } else if app::is_restored_track(s) {
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(text("RESTORED TRACK").font(OVERLINE).color(p.accent))
+                .child(
+                    text("Press Play to rebuild this track in a Sonos queue from the beginning.")
+                        .font(SMALL)
+                        .color(p.muted)
+                        .truncate(),
+                )
         } else {
             row()
                 .w_full()
@@ -1444,7 +1458,7 @@ fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
                 .items_center()
                 .child(text("DIRECT PLAYBACK").font(OVERLINE).color(p.faint))
                 .child(
-                    text("Right-click a Library track to add it to the Sonos queue.")
+                    text("Started outside a Rustonos queue. Queue actions are unavailable.")
                         .font(SMALL)
                         .color(p.muted)
                         .truncate(),
@@ -2337,9 +2351,15 @@ fn tiny_art(s: &State, track: &Track, p: &Palette) -> El {
 fn queue(s: &State, p: &Palette) -> El {
     let total = s.queue.len();
     let summary = match s.current {
-        Some(i) if i < total => format!("Playing track {} of {total}", i + 1),
+        Some(i) if i < total => format!(
+            "Playing track {} of {total} · Click a row to move it to the top",
+            i + 1
+        ),
         _ if total == 0 => "Nothing queued".to_string(),
-        _ => format!("{total} {}", if total == 1 { "track" } else { "tracks" }),
+        _ => format!(
+            "{total} {} · Click a row to move it to the top",
+            if total == 1 { "track" } else { "tracks" }
+        ),
     };
     let header = row()
         .w_full()
@@ -2367,7 +2387,7 @@ fn queue(s: &State, p: &Palette) -> El {
             p,
             Icon::Queue,
             "The queue is empty",
-            "Play any track from the library to play it directly on your Sonos. Use Lire aléatoire for a multi-track queue.",
+            "Play any track from the library to start a Sonos queue. Right-click library tracks to add them, and click a queued row to move it to the top and play it.",
             vec![
                 primary_button("queue-library", "Open library", Some(Icon::Music), p)
                     .on_press(|s: &mut State| s.tab = Tab::Library),
@@ -2439,7 +2459,7 @@ fn queue_row(s: &State, p: &Palette, index: usize) -> El {
     row()
         .key(format!("q-row-{}-{}", index, track.id))
         .role("button")
-        .label(format!("Play {} by {}", track.title, track.artist))
+        .label(format!("Move {} by {} to the top and play", track.title, track.artist))
         .a11y_selected(is_current)
         .focusable(true)
         .cursor(Cursor::Pointer)

@@ -67,25 +67,28 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
 2. Open **Library**. Rustonos scans your Music folder at launch. Press **Add music** to pick audio
    files, or drag files and folders onto the window from Explorer. MP3, FLAC, M4A/AAC, WAV, AIFF,
    OGG/Opus and WMA are included.
-3. **Click a track** to play only that track directly on Sonos, without building a queue from the
+3. **Click a track** to start a real one-track Sonos queue with that track, without queuing the
    visible library. **Right-click a track** for **Add to queue**, **Play next**, and **Add to
    playlist** (the playlist action is a placeholder for now). Add to queue appends to the current
    Sonos queue; Play next inserts immediately after the current track without interrupting it.
-   During direct playback, either action converts the current and selected tracks into a real
-   two-track queue while preserving the current position and playing/paused state. If nothing is
-   playing, either action starts the selected track in a new one-track Sonos queue. Duplicate tracks
-   are supported and the queue is capped at 150 tracks. **Lire aléatoire** plays a random selection
-   from the whole library (or from the connected Navidrome catalogue).
+   Once a Rustonos queue exists, both actions send one `AddURIToQueue` command and do not pause,
+   seek, replace the transport URI, call Play, or clear the queue. If nothing is playing, either
+   action starts the selected track in a new one-track Sonos queue. Queue editing is unavailable
+   when the speaker is playing a direct or external source outside a Rustonos queue. Duplicate
+   tracks are supported and the queue is capped at 150 tracks. **Lire aléatoire** plays a random
+   selection from the whole library (or from the connected Navidrome catalogue).
 4. **Navidrome**: open the Library, press **Navidrome**, fill in the server URL (for example
    `http://192.168.1.10:4533`), username and password, then **Connect**. Rustonos reads all songs
    and album art and adds them to the library next to local tracks; **Sync** refreshes them, and
    **Lire aléatoire** asks Navidrome for random songs even if you did not sync the whole library.
 5. **Now playing** shows album art (or artwork derived from the track), the seek bar, transport
-   buttons and volume. **Queue** shows the current playback queue: one item for a directly played
-   library track, or the random selection. Clicking a queued track jumps to it. **Clear queue**
-   stops the speaker and empties the queue. After a restart, Rustonos restores only the last track
-   and its cover once the speaker status and library/Navidrome sync are available. The first Play
-   rebuilds the temporary media URL and starts that track from the beginning; the full queue and
+   buttons and volume. **Queue** shows the real Sonos queue Rustonos started, including one-track
+   playback and random selections. Clicking a queued row moves that track to the top and plays it;
+   if the row is already current, Rustonos only seeks and plays it without reordering. **Clear
+   queue** stops the speaker and empties the queue. After a restart, Rustonos restores only the
+   last track and its cover once the speaker status and library/Navidrome sync are available. The
+   restored track is playback metadata, not a complete editable queue. The first Play rebuilds a
+   real one-track Sonos queue and starts that track from the beginning; the full queue and
    playback position are not restored.
 6. **To play the PC's own sound on Sonos** (Windows), tick the checkbox at the bottom of the
    sidebar. Everything playing on the PC's default output device now streams to the selected
@@ -113,13 +116,15 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
   network card selected in Settings (or the best physical private-LAN card in automatic mode),
   then each player's device description XML is read for its room name, model and AVTransport /
   RenderingControl control URLs.
-- **Playback**: a library selection plays one track directly with `SetAVTransportURI` (DIDL-Lite
-  metadata) → `Play`, without adding it to the Sonos queue. Random play and explicit queue actions
-  use `RemoveAllTracksFromQueue` → `AddURIToQueue` for each track with DIDL-Lite metadata →
-  `SetAVTransportURI` to `x-rincon-queue:<RINCON_ID>#0` → `Seek TRACK_NR` → `Play`. Right-click
-  additions to an existing Rustonos queue use a single `AddURIToQueue`; direct playback is paused,
-  converted to a queue, seeked to its previous position, and restored to its previous transport
-  state.
+- **Playback**: every Rustonos Library, Random and Queue playback starts a real Sonos queue:
+  `RemoveAllTracksFromQueue` → `AddURIToQueue` for each track with DIDL-Lite metadata →
+  `SetAVTransportURI` to `x-rincon-queue:<RINCON_ID>#0` → `Seek TRACK_NR` → `Play`, including a
+  single track. Right-click additions to an existing Rustonos queue use one `AddURIToQueue` with
+  `EnqueueAsNext=0` or `1` and no pause, seek, transport-URI change, `Play`, or queue clearing.
+  Clicking a Queue row moves it to the top with `ReorderTracksInQueue` and then seeks and plays it
+  (or only seeks/plays when the row is already current), without clearing or re-adding the queue.
+  Whether a speaker's firmware avoids audible rebuffering during a single `AddURIToQueue` still
+  needs validation on physical hardware.
 - **Media server**: an embedded `tiny_http` server bound on a random port serves
   `/media/<id>.<ext>` with byte-range support, `206 Partial Content` and DLNA headers so Sonos can
   stream and seek. URLs use the selected network card's IPv4 address. Navidrome tracks are proxied
@@ -190,9 +195,11 @@ Source layout:
 
 The UI was rendered and inspected on Linux through Rune's headless snapshots (dark and light), and
 interactions were replayed with Rune's headless input scripts. The Sonos SOAP/SSDP code follows the
-UPnP AVTransport and RenderingControl specifications but has not been exercised against a physical
-speaker in this environment; if a command fails, Rustonos shows the speaker's UPnP error text in
-the toast bar at the bottom of the window.
+UPnP AVTransport and RenderingControl specifications and localhost tests prove request sequences,
+but it has not been exercised against a physical speaker in this environment; hardware buffering
+behavior during queue additions and other speaker-specific behavior still need validation. If a
+command fails, Rustonos shows the speaker's UPnP error text in the toast bar at the bottom of the
+window.
 
 ## License
 

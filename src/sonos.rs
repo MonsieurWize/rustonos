@@ -291,7 +291,13 @@ pub fn status(speaker: &Speaker) -> Result<Playback, String> {
     Ok(playback)
 }
 
-fn transport_status(speaker: &Speaker) -> Result<Playback, String> {
+struct TransportStatus {
+    playback: Playback,
+    current_uri: String,
+    queue_length: Option<u32>,
+}
+
+fn transport_status_details(speaker: &Speaker) -> Result<TransportStatus, String> {
     let info = av(speaker, "GetTransportInfo", "<InstanceID>0</InstanceID>")?;
     let state = text_of(&info, "CurrentTransportState").unwrap_or_default();
 
@@ -305,6 +311,13 @@ fn transport_status(speaker: &Speaker) -> Result<Playback, String> {
     let track_uri = text_of(&position, "TrackURI").unwrap_or_default();
     let (title, artist, album) = parse_didl(&metadata);
     let rustonos_track_id = parse_rustonos_track_id(&track_uri, &metadata);
+
+    // GetPositionInfo.TrackURI can describe the current media item even when the transport is
+    // playing from the Sonos queue. GetMediaInfo.CurrentURI tells us which transport is active.
+    let media = av(speaker, "GetMediaInfo", "<InstanceID>0</InstanceID>")?;
+    let current_uri = text_of(&media, "CurrentURI").unwrap_or_default();
+    let queue_length = text_of(&media, "NrTracks").and_then(|value| value.parse::<u32>().ok());
+
     let idle = track_uri.is_empty()
         && state == "STOPPED"
         && track_no == 0
@@ -312,24 +325,49 @@ fn transport_status(speaker: &Speaker) -> Result<Playback, String> {
         && artist.is_empty()
         && album.is_empty()
         && duration == 0;
-    let transport = if idle {
-        TransportKind::Direct
-    } else {
-        transport_kind(speaker, &track_uri)
-    };
+    let transport = classify_transport(speaker, &track_uri, &current_uri, idle);
 
-    Ok(Playback {
-        state,
-        title,
-        artist,
-        album,
-        position: elapsed,
-        duration,
-        volume: 0.0,
-        track_no,
-        rustonos_track_id,
-        transport,
+    Ok(TransportStatus {
+        playback: Playback {
+            state,
+            title,
+            artist,
+            album,
+            position: elapsed,
+            duration,
+            volume: 0.0,
+            track_no,
+            rustonos_track_id,
+            transport,
+        },
+        current_uri,
+        queue_length,
     })
+}
+
+fn transport_status(speaker: &Speaker) -> Result<Playback, String> {
+    transport_status_details(speaker).map(|status| status.playback)
+}
+
+fn classify_transport(
+    speaker: &Speaker,
+    track_uri: &str,
+    current_uri: &str,
+    idle: bool,
+) -> TransportKind {
+    let track_kind = transport_kind(speaker, track_uri);
+    let media_kind = transport_kind(speaker, current_uri);
+    if track_kind == TransportKind::SonosQueue || media_kind == TransportKind::SonosQueue {
+        TransportKind::SonosQueue
+    } else if track_kind == TransportKind::Unknown {
+        if idle {
+            TransportKind::Direct
+        } else {
+            media_kind
+        }
+    } else {
+        track_kind
+    }
 }
 
 fn transport_kind(speaker: &Speaker, track_uri: &str) -> TransportKind {
@@ -412,29 +450,6 @@ fn queue_uri(speaker_id: &str) -> String {
     format!("x-rincon-queue:{id}#0")
 }
 
-/// Plays one HTTP media item directly, without involving the Sonos queue.
-fn play_track(speaker: &Speaker, track: &Track, url: &str) -> Result<(), String> {
-    let metadata = didl(track, url);
-    let agent = slow_agent();
-    av_with(
-        &agent,
-        speaker,
-        "SetAVTransportURI",
-        &format!(
-            "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
-            escape_xml(url),
-            escape_xml(&metadata)
-        ),
-    )?;
-    av_with(
-        &agent,
-        speaker,
-        "Play",
-        "<InstanceID>0</InstanceID><Speed>1</Speed>",
-    )?;
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueInsert {
     End,
@@ -468,12 +483,6 @@ impl QueueEditError {
             may_have_changed,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConversionResult {
-    pub position: u32,
-    pub state: String,
 }
 
 fn add_uri_to_queue(
@@ -516,7 +525,7 @@ fn set_queue_transport(speaker: &Speaker) -> Result<(), String> {
 }
 
 /// Replaces the speaker queue with `tracks`, starts at `start` (zero-based) and plays.
-/// A single track is played directly; larger queues use `AddURIToQueue` and the Sonos queue URI.
+/// Every Rustonos playback, including a single track, uses the real Sonos queue.
 /// `urls[i]` must be the media-server URL for `tracks[i]`.
 pub fn play_queue(
     speaker: &Speaker,
@@ -528,10 +537,6 @@ pub fn play_queue(
         return Err("Empty queue".into());
     }
     let start = start.min(tracks.len() - 1);
-
-    if tracks.len() == 1 {
-        return play_track(speaker, &tracks[0], &urls[0]);
-    }
 
     av(
         speaker,
@@ -573,7 +578,8 @@ pub fn add_to_queue(
     expected_first: u32,
     expected_length: u32,
 ) -> Result<QueueAdd, QueueEditError> {
-    let playback = transport_status(speaker).map_err(QueueEditError::preflight)?;
+    let snapshot = transport_status_details(speaker).map_err(QueueEditError::preflight)?;
+    let playback = &snapshot.playback;
     if playback.transport != TransportKind::SonosQueue
         || playback.rustonos_track_id != Some(expected_track_id)
         || expected_track_no == 0
@@ -583,12 +589,8 @@ pub fn add_to_queue(
             "The speaker queue changed before the command",
         ));
     }
-    let media = av(speaker, "GetMediaInfo", "<InstanceID>0</InstanceID>")
-        .map_err(QueueEditError::preflight)?;
-    let current_uri = text_of(&media, "CurrentURI").unwrap_or_default();
-    let queue_length = text_of(&media, "NrTracks").and_then(|value| value.parse::<u32>().ok());
-    if transport_kind(speaker, &current_uri) != TransportKind::SonosQueue
-        || queue_length != Some(expected_length.saturating_sub(1))
+    if transport_kind(speaker, &snapshot.current_uri) != TransportKind::SonosQueue
+        || snapshot.queue_length != Some(expected_length.saturating_sub(1))
     {
         return Err(QueueEditError::preflight(
             "The speaker queue changed before the command",
@@ -597,6 +599,71 @@ pub fn add_to_queue(
     let add = add_uri_to_queue(speaker, track, url, insert)
         .map_err(|err| QueueEditError::mutation(err, true))?;
     verify_add(add, expected_first, expected_length)
+}
+
+fn reorder_track_to_top(speaker: &Speaker, index: usize) -> Result<(), String> {
+    av(
+        speaker,
+        "ReorderTracksInQueue",
+        &format!(
+            "<InstanceID>0</InstanceID><StartingIndex>{}</StartingIndex><NumberOfTracks>1</NumberOfTracks><InsertBefore>1</InsertBefore><UpdateID></UpdateID>",
+            index + 1
+        ),
+    )?;
+    Ok(())
+}
+
+/// Preflights a trusted queue mirror, moves the selected queue row to the top when needed, then
+/// seeks to and plays it without clearing or rebuilding the Sonos queue.
+pub fn play_queue_track(
+    speaker: &Speaker,
+    expected_track_id: u64,
+    expected_track_no: u32,
+    expected_length: u32,
+    selected_index: usize,
+    reorder_to_top: bool,
+    closing: &AtomicBool,
+) -> Result<(), QueueEditError> {
+    if closing.load(Ordering::Acquire) {
+        return Err(QueueEditError::preflight("application is shutting down"));
+    }
+    let snapshot = transport_status_details(speaker).map_err(QueueEditError::preflight)?;
+    let playback = &snapshot.playback;
+    if playback.transport != TransportKind::SonosQueue
+        || playback.rustonos_track_id != Some(expected_track_id)
+        || expected_track_no == 0
+        || playback.track_no != expected_track_no
+        || transport_kind(speaker, &snapshot.current_uri) != TransportKind::SonosQueue
+        || snapshot.queue_length != Some(expected_length)
+        || selected_index >= expected_length as usize
+    {
+        return Err(QueueEditError::preflight(
+            "The speaker queue changed before the command",
+        ));
+    }
+    if reorder_to_top {
+        if selected_index == 0 {
+            return Err(QueueEditError::preflight(
+                "The speaker queue changed before the command",
+            ));
+        }
+        if closing.load(Ordering::Acquire) {
+            return Err(QueueEditError::preflight("application is shutting down"));
+        }
+        reorder_track_to_top(speaker, selected_index)
+            .map_err(|err| QueueEditError::mutation(err, true))?;
+    }
+    if closing.load(Ordering::Acquire) {
+        return Err(QueueEditError::mutation("application is shutting down", true));
+    }
+    let target_track_no = if reorder_to_top {
+        1
+    } else {
+        selected_index + 1
+    };
+    seek_track(speaker, target_track_no).map_err(|err| QueueEditError::mutation(err, true))?;
+    play(speaker).map_err(|err| QueueEditError::mutation(err, true))?;
+    Ok(())
 }
 
 pub fn start_queue(
@@ -633,87 +700,6 @@ pub fn start_queue(
     seek_track(speaker, 1).map_err(|err| QueueEditError::mutation(err, true))?;
     play(speaker).map_err(|err| QueueEditError::mutation(err, true))?;
     Ok(add)
-}
-
-pub fn convert_direct_to_queue(
-    speaker: &Speaker,
-    expected_track_id: u64,
-    current: &Track,
-    current_url: &str,
-    selected: &Track,
-    selected_url: &str,
-    closing: &AtomicBool,
-) -> Result<ConversionResult, QueueEditError> {
-    let before = transport_status(speaker).map_err(QueueEditError::preflight)?;
-    if before.transport != TransportKind::Direct
-        || before.rustonos_track_id != Some(expected_track_id)
-        || !matches!(before.state.as_str(), "PLAYING" | "PAUSED_PLAYBACK")
-    {
-        return Err(QueueEditError::preflight(
-            "The direct playback changed before the command",
-        ));
-    }
-    let was_playing = before.state == "PLAYING";
-    if was_playing {
-        pause(speaker).map_err(QueueEditError::preflight)?;
-    }
-    let settled = transport_status(speaker).map_err(QueueEditError::preflight)?;
-    if settled.transport != TransportKind::Direct
-        || settled.rustonos_track_id != Some(expected_track_id)
-    {
-        return Err(QueueEditError::preflight(
-            "The direct playback changed before the command",
-        ));
-    }
-    let position = settled.position;
-    if closing.load(Ordering::Acquire) {
-        return Err(QueueEditError::preflight("application is shutting down"));
-    }
-    av(
-        speaker,
-        "RemoveAllTracksFromQueue",
-        "<InstanceID>0</InstanceID>",
-    )
-    .map_err(|err| QueueEditError::mutation(err, true))?;
-    verify_add(
-        add_uri_to_queue(speaker, current, current_url, QueueInsert::At(1))
-            .map_err(|err| QueueEditError::mutation(err, true))?,
-        1,
-        1,
-    )?;
-    if closing.load(Ordering::Acquire) {
-        return Err(QueueEditError::mutation("application is shutting down", true));
-    }
-    verify_add(
-        add_uri_to_queue(speaker, selected, selected_url, QueueInsert::At(2))
-            .map_err(|err| QueueEditError::mutation(err, true))?,
-        2,
-        2,
-    )?;
-    set_queue_transport(speaker).map_err(|err| QueueEditError::mutation(err, true))?;
-    seek_track(speaker, 1).map_err(|err| QueueEditError::mutation(err, true))?;
-    if was_playing {
-        seek_seconds(speaker, position).map_err(|err| QueueEditError::mutation(err, true))?;
-        play(speaker).map_err(|err| QueueEditError::mutation(err, true))?;
-    } else {
-        seek_seconds(speaker, position).map_err(|err| QueueEditError::mutation(err, true))?;
-        let info = av(speaker, "GetTransportInfo", "<InstanceID>0</InstanceID>")
-            .map_err(|err| QueueEditError::mutation(err, true))?;
-        let state = text_of(&info, "CurrentTransportState").unwrap_or_default();
-        if state != "PAUSED_PLAYBACK" {
-            play(speaker).map_err(|err| QueueEditError::mutation(err, true))?;
-            pause(speaker).map_err(|err| QueueEditError::mutation(err, true))?;
-            seek_seconds(speaker, position).map_err(|err| QueueEditError::mutation(err, true))?;
-        }
-    }
-    Ok(ConversionResult {
-        position,
-        state: if was_playing {
-            "PLAYING".into()
-        } else {
-            "PAUSED_PLAYBACK".into()
-        },
-    })
 }
 
 fn seek_track(speaker: &Speaker, track_no: usize) -> Result<(), String> {
@@ -992,68 +978,56 @@ mod tests {
     }
 
     #[test]
-    fn one_track_plays_directly_without_queue_commands() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let port = server
-            .server_addr()
-            .to_ip()
-            .map(|addr| addr.port())
-            .unwrap();
-        let worker = std::thread::spawn(move || {
-            let mut bodies = Vec::new();
-            for mut request in server.incoming_requests().take(2) {
-                let mut body = String::new();
-                request.as_reader().read_to_string(&mut body).unwrap();
-                bodies.push(body);
-                request
-                    .respond(tiny_http::Response::from_string(""))
-                    .unwrap();
-            }
-            bodies
-        });
-        let speaker = Speaker {
-            id: "uuid:RINCON_TEST".into(),
-            room: "Test".into(),
-            model: "Sonos".into(),
-            av_control: format!("http://127.0.0.1:{port}/av"),
-            rc_control: format!("http://127.0.0.1:{port}/rc"),
-        };
-        let track = Track {
-            id: 7,
-            path: "x.mp3".into(),
-            title: "One".into(),
-            artist: "Artist".into(),
-            album: "Album".into(),
-            secs: 10,
-            ext: "mp3".into(),
-            cover_id: None,
-            remote_url: None,
-        };
-        let url = "http://192.168.1.2:5555/media/7.mp3".to_string();
+    fn one_track_play_queue_uses_real_sonos_queue_sequence() {
+        let track = test_track(7);
+        let (speaker, worker) = mock_speaker(vec![
+            empty_soap_response("RemoveAllTracksFromQueue"),
+            queue_add_response(1, 1),
+            empty_soap_response("SetAVTransportURI"),
+            empty_soap_response("Seek"),
+            empty_soap_response("Play"),
+        ]);
+
         play_queue(
             &speaker,
             std::slice::from_ref(&track),
-            std::slice::from_ref(&url),
+            &[media_url(7)],
             0,
         )
         .unwrap();
 
-        let bodies = worker.join().unwrap();
-        assert_eq!(bodies.len(), 2);
-        assert!(bodies[0].contains("SetAVTransportURI"), "{}", bodies[0]);
+        let requests = worker.join().unwrap();
+        assert_eq!(
+            actions(&requests),
+            vec![
+                "RemoveAllTracksFromQueue",
+                "AddURIToQueue",
+                "SetAVTransportURI",
+                "Seek",
+                "Play",
+            ]
+        );
         assert!(
-            bodies[0].contains(
-                "<CurrentURI>http://192.168.1.2:5555/media/7.mp3</CurrentURI>"
-            ),
+            requests[1]
+                .body
+                .contains("<EnqueuedURI>http://192.168.1.2:5555/media/7.mp3?rustonos=1</EnqueuedURI>"),
             "{}",
-            bodies[0]
+            requests[1].body
         );
         assert!(
-            !bodies
-                .iter()
-                .any(|body| body.contains("AddURIToQueue"))
+            requests[2]
+                .body
+                .contains("<CurrentURI>x-rincon-queue:RINCON_TEST#0</CurrentURI>"),
+            "{}",
+            requests[2].body
         );
-        assert!(bodies[1].contains("Play"), "{}", bodies[1]);
+        assert!(
+            requests[3]
+                .body
+                .contains("<Unit>TRACK_NR</Unit><Target>1</Target>"),
+            "{}",
+            requests[3].body
+        );
     }
 
     #[test]
@@ -1185,13 +1159,24 @@ mod tests {
         )
     }
 
-    fn media_info_response(speaker_id: &str, queue_length: u32) -> String {
+    fn media_info_with_uri(current_uri: &str, queue_length: u32) -> String {
         soap_response(
             "GetMediaInfo",
             &format!(
                 "<CurrentURI>{}</CurrentURI><NrTracks>{queue_length}</NrTracks>",
-                queue_uri(speaker_id)
+                escape_xml(current_uri)
             ),
+        )
+    }
+
+    fn media_info_response(speaker_id: &str, queue_length: u32) -> String {
+        media_info_with_uri(&queue_uri(speaker_id), queue_length)
+    }
+
+    fn volume_response(volume: u32) -> String {
+        soap_response(
+            "GetVolume",
+            &format!("<CurrentVolume>{volume}</CurrentVolume>"),
         )
     }
 
@@ -1352,6 +1337,7 @@ mod tests {
         let (speaker, worker) = mock_speaker(vec![
             transport_response("STOPPED"),
             position_response(&track, "", 0, "0:00:00"),
+            media_info_with_uri("", 0),
             empty_soap_response("RemoveAllTracksFromQueue"),
             queue_add_response(1, 1),
             empty_soap_response("SetAVTransportURI"),
@@ -1380,9 +1366,166 @@ mod tests {
             vec![
                 "GetTransportInfo",
                 "GetPositionInfo",
+                "GetMediaInfo",
                 "RemoveAllTracksFromQueue",
                 "AddURIToQueue",
                 "SetAVTransportURI",
+                "Seek",
+                "Play",
+            ]
+        );
+        assert!(
+            requests[4]
+                .body
+                .contains("<DesiredFirstTrackNumberEnqueued>1</DesiredFirstTrackNumberEnqueued>"),
+            "{}",
+            requests[4].body
+        );
+        assert!(
+            requests[5]
+                .body
+                .contains("<CurrentURI>x-rincon-queue:RINCON_TEST#0</CurrentURI>"),
+            "{}",
+            requests[5].body
+        );
+        assert!(
+            requests[6].body.contains("<Unit>TRACK_NR</Unit><Target>1</Target>"),
+            "{}",
+            requests[6].body
+        );
+    }
+
+    #[test]
+    fn adding_to_one_track_queue_uses_one_add_uri_for_end_and_next() {
+        let current = test_track(7);
+        let added = test_track(8);
+        let queue_uri = queue_uri("uuid:RINCON_TEST");
+        for (insert, enqueue_as_next) in [(QueueInsert::End, "0"), (QueueInsert::Next, "1")] {
+            let (speaker, worker) = mock_speaker(vec![
+                transport_response("PLAYING"),
+                position_response(&current, &queue_uri, 1, "0:00:12"),
+                media_info_response("uuid:RINCON_TEST", 1),
+                queue_add_response(2, 2),
+            ]);
+
+            let add = add_to_queue(
+                &speaker,
+                7,
+                1,
+                &added,
+                &media_url(8),
+                insert,
+                2,
+                2,
+            )
+            .unwrap();
+
+            assert_eq!(add.first_track, Some(2));
+            assert_eq!(add.new_queue_length, Some(2));
+            let requests = worker.join().unwrap();
+            assert_eq!(
+                actions(&requests),
+                vec![
+                    "GetTransportInfo",
+                    "GetPositionInfo",
+                    "GetMediaInfo",
+                    "AddURIToQueue",
+                ]
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request.action == "AddURIToQueue")
+                    .count(),
+                1
+            );
+            assert!(
+                requests[3]
+                    .body
+                    .contains(&format!("<EnqueueAsNext>{enqueue_as_next}</EnqueueAsNext>")),
+                "{}",
+                requests[3].body
+            );
+            for forbidden in [
+                "Pause",
+                "Seek",
+                "SetAVTransportURI",
+                "Play",
+                "RemoveAllTracksFromQueue",
+            ] {
+                assert!(
+                    !requests.iter().any(|request| request.action == forbidden),
+                    "unexpected {forbidden}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn play_queue_track_reorders_selected_row_then_seeks_and_plays() {
+        let current = test_track(7);
+        let queue_uri = queue_uri("uuid:RINCON_TEST");
+        let (speaker, worker) = mock_speaker(vec![
+            transport_response("PLAYING"),
+            position_response(&current, &queue_uri, 2, "0:00:12"),
+            media_info_response("uuid:RINCON_TEST", 3),
+            empty_soap_response("ReorderTracksInQueue"),
+            empty_soap_response("Seek"),
+            empty_soap_response("Play"),
+        ]);
+
+        play_queue_track(&speaker, 7, 2, 3, 2, true, &AtomicBool::new(false)).unwrap();
+
+        let requests = worker.join().unwrap();
+        assert_eq!(
+            actions(&requests),
+            vec![
+                "GetTransportInfo",
+                "GetPositionInfo",
+                "GetMediaInfo",
+                "ReorderTracksInQueue",
+                "Seek",
+                "Play",
+            ]
+        );
+        let reorder = &requests[3].body;
+        assert!(
+            reorder.contains(
+                "<InstanceID>0</InstanceID><StartingIndex>3</StartingIndex>\
+                 <NumberOfTracks>1</NumberOfTracks><InsertBefore>1</InsertBefore><UpdateID></UpdateID>"
+            ),
+            "{reorder}"
+        );
+        assert!(
+            requests[4]
+                .body
+                .contains("<Unit>TRACK_NR</Unit><Target>1</Target>"),
+            "{}",
+            requests[4].body
+        );
+    }
+
+    #[test]
+    fn play_queue_track_on_current_row_only_seeks_and_plays() {
+        let current = test_track(7);
+        let queue_uri = queue_uri("uuid:RINCON_TEST");
+        let (speaker, worker) = mock_speaker(vec![
+            transport_response("PLAYING"),
+            position_response(&current, &queue_uri, 2, "0:00:12"),
+            media_info_response("uuid:RINCON_TEST", 3),
+            empty_soap_response("Seek"),
+            empty_soap_response("Play"),
+        ]);
+
+        play_queue_track(&speaker, 7, 2, 3, 1, false, &AtomicBool::new(false)).unwrap();
+
+        let requests = worker.join().unwrap();
+        assert_eq!(
+            actions(&requests),
+            vec![
+                "GetTransportInfo",
+                "GetPositionInfo",
+                "GetMediaInfo",
                 "Seek",
                 "Play",
             ]
@@ -1390,183 +1533,99 @@ mod tests {
         assert!(
             requests[3]
                 .body
-                .contains("<DesiredFirstTrackNumberEnqueued>1</DesiredFirstTrackNumberEnqueued>"),
+                .contains("<Unit>TRACK_NR</Unit><Target>2</Target>"),
             "{}",
             requests[3].body
         );
-        assert!(
-            requests[4]
-                .body
-                .contains("<CurrentURI>x-rincon-queue:RINCON_TEST#0</CurrentURI>"),
-            "{}",
-            requests[4].body
-        );
-        assert!(
-            requests[5].body.contains("<Unit>TRACK_NR</Unit><Target>1</Target>"),
-            "{}",
-            requests[5].body
-        );
     }
 
     #[test]
-    fn convert_playing_preserves_settled_rel_time_and_finishes_with_play() {
+    fn rejected_reorder_is_reported_as_possibly_changing_the_queue() {
         let current = test_track(7);
-        let selected = test_track(8);
-        let current_url = media_url(7);
-        let selected_url = media_url(8);
+        let queue_uri = queue_uri("uuid:RINCON_TEST");
+        let responses = vec![
+            transport_response("PLAYING"),
+            position_response(&current, &queue_uri, 2, "0:00:12"),
+            media_info_response("uuid:RINCON_TEST", 3),
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+             <s:Body><s:Fault><detail><UPnPError>\
+             <errorCode>712</errorCode><errorDescription>Reorder rejected</errorDescription>\
+             </UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+                .to_string(),
+        ];
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server
+            .server_addr()
+            .to_ip()
+            .map(|addr| addr.port())
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (index, response) in responses.into_iter().enumerate() {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("timed out waiting for a SOAP request");
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                let action = request_action(&body);
+                let content_type =
+                    tiny_http::Header::from_bytes("Content-Type", "text/xml; charset=\"utf-8\"")
+                        .unwrap();
+                let mut reply =
+                    tiny_http::Response::from_string(response).with_header(content_type);
+                if index == 3 {
+                    reply = reply.with_status_code(500);
+                }
+                request.respond(reply).unwrap();
+                requests.push(SoapRequest { action, body });
+            }
+            requests
+        });
+        let speaker = Speaker {
+            id: "uuid:RINCON_TEST".into(),
+            room: "Test".into(),
+            model: "Sonos".into(),
+            av_control: format!("http://127.0.0.1:{port}/av"),
+            rc_control: format!("http://127.0.0.1:{port}/rc"),
+        };
+
+        let error =
+            play_queue_track(&speaker, 7, 2, 3, 2, true, &AtomicBool::new(false)).unwrap_err();
+
+        assert!(error.may_have_changed);
+        assert!(error.message.contains("Reorder rejected"), "{}", error.message);
+        let requests = worker.join().unwrap();
+        let actions = actions(&requests);
+        assert_eq!(actions.last().copied(), Some("ReorderTracksInQueue"));
+    }
+
+    #[test]
+    fn status_uses_media_current_uri_for_queue_mode() {
+        let track = test_track(7);
         let (speaker, worker) = mock_speaker(vec![
             transport_response("PLAYING"),
-            position_response(&current, &current_url, 1, "0:00:01"),
-            empty_soap_response("Pause"),
-            transport_response("PAUSED_PLAYBACK"),
-            position_response(&current, &current_url, 1, "0:01:05"),
-            empty_soap_response("RemoveAllTracksFromQueue"),
-            queue_add_response(1, 1),
-            queue_add_response(2, 2),
-            empty_soap_response("SetAVTransportURI"),
-            empty_soap_response("Seek"),
-            empty_soap_response("Seek"),
-            empty_soap_response("Play"),
+            position_response(&track, &media_url(7), 1, "0:00:12"),
+            media_info_response("uuid:RINCON_TEST", 2),
+            volume_response(42),
         ]);
 
-        let result = convert_direct_to_queue(
-            &speaker,
-            7,
-            &current,
-            &current_url,
-            &selected,
-            &selected_url,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        let playback = status(&speaker).unwrap();
 
-        assert_eq!(
-            result,
-            ConversionResult {
-                position: 65,
-                state: "PLAYING".into(),
-            }
-        );
+        assert_eq!(playback.transport, TransportKind::SonosQueue);
+        assert_eq!(playback.rustonos_track_id, Some(7));
+        assert!((playback.volume - 0.42).abs() < 1e-6);
         let requests = worker.join().unwrap();
         assert_eq!(
             actions(&requests),
             vec![
                 "GetTransportInfo",
                 "GetPositionInfo",
-                "Pause",
-                "GetTransportInfo",
-                "GetPositionInfo",
-                "RemoveAllTracksFromQueue",
-                "AddURIToQueue",
-                "AddURIToQueue",
-                "SetAVTransportURI",
-                "Seek",
-                "Seek",
-                "Play",
+                "GetMediaInfo",
+                "GetVolume",
             ]
         );
-        let additions: Vec<_> = requests
-            .iter()
-            .filter(|request| request.action == "AddURIToQueue")
-            .collect();
-        assert_eq!(additions.len(), 2);
-        assert!(
-            additions[0]
-                .body
-                .contains("<DesiredFirstTrackNumberEnqueued>1</DesiredFirstTrackNumberEnqueued>"),
-            "{}",
-            additions[0].body
-        );
-        assert!(
-            additions[1]
-                .body
-                .contains("<DesiredFirstTrackNumberEnqueued>2</DesiredFirstTrackNumberEnqueued>"),
-            "{}",
-            additions[1].body
-        );
-        let relative_seek = requests
-            .iter()
-            .find(|request| {
-                request.action == "Seek" && request.body.contains("<Unit>REL_TIME</Unit>")
-            })
-            .unwrap();
-        assert!(
-            relative_seek.body.contains("<Target>0:01:05</Target>"),
-            "{}",
-            relative_seek.body
-        );
-        assert_eq!(requests.last().unwrap().action, "Play");
-    }
-
-    #[test]
-    fn convert_paused_restores_rel_time_and_finishes_with_pause() {
-        let current = test_track(7);
-        let selected = test_track(8);
-        let current_url = media_url(7);
-        let selected_url = media_url(8);
-        let (speaker, worker) = mock_speaker(vec![
-            transport_response("PAUSED_PLAYBACK"),
-            position_response(&current, &current_url, 1, "0:02:03"),
-            transport_response("PAUSED_PLAYBACK"),
-            position_response(&current, &current_url, 1, "0:02:03"),
-            empty_soap_response("RemoveAllTracksFromQueue"),
-            queue_add_response(1, 1),
-            queue_add_response(2, 2),
-            empty_soap_response("SetAVTransportURI"),
-            empty_soap_response("Seek"),
-            empty_soap_response("Seek"),
-            transport_response("PAUSED_PLAYBACK"),
-        ]);
-
-        let result = convert_direct_to_queue(
-            &speaker,
-            7,
-            &current,
-            &current_url,
-            &selected,
-            &selected_url,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-
-        assert_eq!(
-            result,
-            ConversionResult {
-                position: 123,
-                state: "PAUSED_PLAYBACK".into(),
-            }
-        );
-        let requests = worker.join().unwrap();
-        assert_eq!(
-            actions(&requests),
-            vec![
-                "GetTransportInfo",
-                "GetPositionInfo",
-                "GetTransportInfo",
-                "GetPositionInfo",
-                "RemoveAllTracksFromQueue",
-                "AddURIToQueue",
-                "AddURIToQueue",
-                "SetAVTransportURI",
-                "Seek",
-                "Seek",
-                "GetTransportInfo",
-            ]
-        );
-        let relative_seeks: Vec<_> = requests
-            .iter()
-            .filter(|request| {
-                request.action == "Seek" && request.body.contains("<Unit>REL_TIME</Unit>")
-            })
-            .collect();
-        assert_eq!(relative_seeks.len(), 1);
-        assert!(
-            relative_seeks[0].body.contains("<Target>0:02:03</Target>"),
-            "{}",
-            relative_seeks[0].body
-        );
-        assert_eq!(requests.last().unwrap().action, "GetTransportInfo");
-        assert!(!requests.iter().any(|request| request.action == "Play"));
     }
 
     #[test]
@@ -1576,6 +1635,7 @@ mod tests {
         let (speaker, worker) = mock_speaker(vec![
             transport_response("PLAYING"),
             position_response(&current, &queue_uri, 9, "0:00:12"),
+            media_info_response("uuid:RINCON_TEST", 4),
         ]);
 
         let error = add_to_queue(
@@ -1592,32 +1652,10 @@ mod tests {
 
         assert!(!error.may_have_changed);
         let requests = worker.join().unwrap();
-        assert_eq!(actions(&requests), vec!["GetTransportInfo", "GetPositionInfo"]);
-    }
-
-    #[test]
-    fn stale_direct_preflight_does_not_pause_or_mutate_the_queue() {
-        let current = test_track(7);
-        let current_url = media_url(7);
-        let (speaker, worker) = mock_speaker(vec![
-            transport_response("PLAYING"),
-            position_response(&current, &current_url, 1, "0:00:12"),
-        ]);
-
-        let error = convert_direct_to_queue(
-            &speaker,
-            999,
-            &current,
-            &current_url,
-            &test_track(8),
-            &media_url(8),
-            &AtomicBool::new(false),
-        )
-        .unwrap_err();
-
-        assert!(!error.may_have_changed);
-        let requests = worker.join().unwrap();
-        assert_eq!(actions(&requests), vec!["GetTransportInfo", "GetPositionInfo"]);
+        assert_eq!(
+            actions(&requests),
+            vec!["GetTransportInfo", "GetPositionInfo", "GetMediaInfo"]
+        );
     }
 
     #[test]
