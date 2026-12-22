@@ -61,6 +61,59 @@ impl CommandTracker {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LastTrack {
+    speaker_id: String,
+    track_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RestoreStatus {
+    #[default]
+    Unknown,
+    Matching,
+    External,
+}
+
+#[derive(Debug, Default)]
+struct Restore {
+    last: Option<LastTrack>,
+    status: RestoreStatus,
+    needs_rebind: bool,
+}
+
+impl Restore {
+    fn observe(&mut self, speaker_id: &str, playback: &Playback) {
+        let matches = self.last.as_ref().is_some_and(|last| {
+            last.speaker_id == speaker_id
+                && playback.rustonos_track_id == Some(last.track_id)
+        });
+        if matches {
+            self.status = RestoreStatus::Matching;
+        } else if playback.rustonos_track_id.is_some() || playback.has_track() {
+            self.status = RestoreStatus::External;
+            self.needs_rebind = false;
+        }
+    }
+
+    fn track<'a>(
+        &self,
+        speaker_id: &str,
+        playback: &Playback,
+        library: &'a [Track],
+        empty_queue: bool,
+    ) -> Option<&'a Track> {
+        if !empty_queue || self.status != RestoreStatus::Matching {
+            return None;
+        }
+        let last = self.last.as_ref()?;
+        if last.speaker_id != speaker_id || playback.rustonos_track_id != Some(last.track_id) {
+            return None;
+        }
+        library.iter().find(|track| track.id == last.track_id)
+    }
+}
+
 pub struct State {
     pub handle: AppHandle<State>,
 
@@ -78,6 +131,7 @@ pub struct State {
     pub active: Option<usize>,
     pub scanning: bool,
     pub scan: Latest<Vec<Speaker>>,
+    speaker_chosen: bool,
 
     // Library.
     pub library: Vec<Track>,
@@ -112,6 +166,7 @@ pub struct State {
     pub current: Option<usize>,
     /// Local metadata for the queue track that is playing, when we started it.
     pub now_track: Option<Track>,
+    restore: Restore,
     /// (speaker id, status result): stale answers from a previously selected speaker are dropped.
     pub status: Latest<(String, Result<Playback, String>)>,
     pub volume: f32,
@@ -164,6 +219,7 @@ impl State {
             active: None,
             scanning: false,
             scan: Latest::default(),
+            speaker_chosen: false,
             library: Vec::new(),
             library_loading: false,
             library_scan: Latest::default(),
@@ -190,6 +246,7 @@ impl State {
             queue: Vec::new(),
             current: None,
             now_track: None,
+            restore: Restore::default(),
             status: Latest::default(),
             volume: 0.35,
             dragging_volume: false,
@@ -381,6 +438,29 @@ pub fn setup(s: &mut State, waker: Waker) {
     }
 }
 
+fn restore_last_track(s: &mut State) {
+    let empty_queue = s.queue.is_empty() && s.now_track.is_none() && !s.desktop_enabled;
+    let Some(speaker) = s.active_speaker().cloned() else {
+        return;
+    };
+    let Some(track) = s
+        .restore
+        .track(&speaker.id, &s.playback, &s.library, empty_queue)
+        .cloned()
+    else {
+        return;
+    };
+    if let Some(server) = &s.server {
+        server.register(std::slice::from_ref(&track));
+    }
+    s.queue = vec![track.clone()];
+    s.current = Some(0);
+    s.now_track = Some(track.clone());
+    s.restore.needs_rebind = true;
+    s.request_covers(std::slice::from_ref(&track));
+    logging::push(format!("Restored last track: {}", track.title));
+}
+
 /// Called at the start of every frame. Returns true when state changed.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.frame = now;
@@ -419,6 +499,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.active = previous
             .as_ref()
             .and_then(|id| s.speakers.iter().position(|sp| &sp.id == id))
+            .or_else(|| {
+                (!s.speaker_chosen)
+                    .then(|| s.restore.last.as_ref())
+                    .flatten()
+                    .and_then(|last| s.speakers.iter().position(|sp| sp.id == last.speaker_id))
+            })
             .or_else(|| (!s.speakers.is_empty()).then_some(0));
         if let Some(speaker) = s.active_speaker() {
             logging::push(format!("Selected speaker: {} ({})", speaker.room, speaker.model));
@@ -512,14 +598,31 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     if !s.dragging_volume && playback.volume >= 0.0 {
                         s.volume = playback.volume;
                     }
-                    // Queue playback reports a 1-based track number into our queue.
-                    let track_no = playback.track_no as usize;
-                    if track_no >= 1 && track_no <= s.queue.len() {
-                        let idx = track_no - 1;
-                        if s.current != Some(idx) || s.now_track.as_ref() != s.queue.get(idx) {
-                            s.current = Some(idx);
-                            s.now_track = Some(s.queue[idx].clone());
+                    let owned = playback.rustonos_track_id.and_then(|track_id| {
+                        s.queue.iter().position(|track| track.id == track_id)
+                    });
+                    if let Some(idx) = owned {
+                        let changed = s.current != Some(idx)
+                            || s.now_track.as_ref() != s.queue.get(idx)
+                            || s.restore.last.as_ref().is_some_and(|last| {
+                                last.speaker_id != id || last.track_id != s.queue[idx].id
+                            });
+                        s.current = Some(idx);
+                        s.now_track = Some(s.queue[idx].clone());
+                        if changed {
+                            remember_last_track(s, s.queue[idx].id);
                         }
+                    }
+                    s.restore.observe(&id, &playback);
+                    if s.restore.status == RestoreStatus::External
+                        && playback.rustonos_track_id.is_some()
+                        && s.now_track.as_ref().is_some_and(|track| {
+                            Some(track.id) != playback.rustonos_track_id
+                        })
+                    {
+                        s.queue.clear();
+                        s.current = None;
+                        s.now_track = None;
                     }
                     let preview = s.seek_preview;
                     s.playback = playback;
@@ -541,6 +644,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.last_request = -10.0;
         }
     }
+
+    restore_last_track(s);
 
     if s.active.is_some() {
         if s.pending == 0 && now - s.last_request > 0.9 && !s.status.is_busy() {
@@ -635,6 +740,8 @@ fn stop_desktop_capture(s: &mut State) {
 
 impl State {
     fn reset_playback_view(&mut self) {
+        self.restore.status = RestoreStatus::Unknown;
+        self.restore.needs_rebind = false;
         self.playback = Playback::default();
         self.queue.clear();
         self.current = None;
@@ -675,6 +782,7 @@ pub fn select_speaker(s: &mut State, index: usize, tx: &mut Tx) {
         stop_desktop_capture(s);
     }
     s.active = Some(index);
+    s.speaker_chosen = true;
     s.reset_playback_view();
     if let Some(old) = previous {
         let closing = Arc::clone(&s.close_requested);
@@ -802,7 +910,12 @@ where
 
 fn media_urls(s: &State, tracks: &[Track]) -> Option<Vec<String>> {
     let server = s.server.as_ref()?;
-    Some(tracks.iter().map(|t| server.url_for(t)).collect())
+    Some(
+        tracks
+            .iter()
+            .map(|track| format!("{}?rustonos=1", server.url_for(track)))
+            .collect(),
+    )
 }
 
 /// Sends `queue` to the active speaker, starting at 0-based `index`.
@@ -851,6 +964,7 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
         duration: track.secs,
         volume: s.volume,
         track_no: (index + 1) as u32,
+        rustonos_track_id: Some(track.id),
     };
     s.seek_preview = None;
     s.tab = Tab::NowPlaying;
@@ -864,6 +978,7 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
     );
     art_tracks.extend(queue.iter().take(8).cloned());
     s.request_covers(&art_tracks);
+    remember_last_track(s, track.id);
 
     let to_send = queue.clone();
     run_command(s, "play", move |speaker| {
@@ -961,6 +1076,37 @@ pub fn play_from_queue(s: &mut State, index: usize) {
 
 pub fn toggle_play(s: &mut State) {
     let playing = s.playback.is_playing();
+    let restored = !playing
+        && s.restore.needs_rebind
+        && s.restore.status == RestoreStatus::Matching;
+    if restored {
+        let Some(track) = s.now_track.clone() else {
+            s.toast("Sync the library or Navidrome before playing this track.");
+            return;
+        };
+        play_queue(s, vec![track], 0);
+        return;
+    }
+    if !playing
+        && s.restore.status == RestoreStatus::Matching
+        && s.now_track.is_none()
+    {
+        s.toast("Sync the library or Navidrome before playing this track.");
+        return;
+    }
+    if !playing
+        && s.now_track.is_none()
+        && s.restore.last.is_some()
+        && s.restore.status == RestoreStatus::Unknown
+    {
+        let waiting_for_active_speaker = s.restore.last.as_ref().is_some_and(|last| {
+            s.active_speaker().is_some_and(|speaker| speaker.id == last.speaker_id)
+        });
+        if waiting_for_active_speaker {
+            s.toast("Waiting for the speaker status before playing.");
+            return;
+        }
+    }
     s.playback.state = if playing {
         "PAUSED_PLAYBACK".into()
     } else {
@@ -1025,6 +1171,8 @@ pub fn nudge_seek(s: &mut State, delta: i32) {
 
 pub fn clear_queue(s: &mut State) {
     stop_desktop_capture(s);
+    s.restore = Restore::default();
+    write_last_track(&mut prefs(), None);
     s.queue.clear();
     s.current = None;
     s.now_track = None;
@@ -1099,6 +1247,7 @@ fn start_desktop_audio(s: &mut State) {
                 duration: 0,
                 volume: s.volume,
                 track_no: 0,
+                rustonos_track_id: None,
             };
             logging::push(format!("PC audio stream URL: {url}"));
             send_desktop_stream(s, speaker, url);
@@ -1210,8 +1359,52 @@ fn saved_navidrome_config(s: &State) -> Option<navidrome::Config> {
     config.is_complete().then_some(config)
 }
 
+const LAST_SPEAKER_KEY: &str = "last_speaker_id";
+const LAST_TRACK_KEY: &str = "last_track_id";
+
+fn read_last_track(prefs: &rune::prefs::Prefs) -> Option<LastTrack> {
+    let speaker_id = prefs.get::<String>(LAST_SPEAKER_KEY)?;
+    let track_id = prefs.get::<String>(LAST_TRACK_KEY)?.parse().ok()?;
+    (!speaker_id.is_empty()).then_some(LastTrack {
+        speaker_id,
+        track_id,
+    })
+}
+
+fn write_last_track(prefs: &mut rune::prefs::Prefs, last: Option<&LastTrack>) {
+    let track = last.map(|last| last.track_id.to_string());
+    let result = match (last, track.as_deref()) {
+        (Some(last), Some(track)) => prefs
+            .set(LAST_SPEAKER_KEY, &last.speaker_id)
+            .and_then(|_| prefs.set(LAST_TRACK_KEY, track)),
+        _ => prefs
+            .remove(LAST_SPEAKER_KEY)
+            .and_then(|_| prefs.remove(LAST_TRACK_KEY)),
+    };
+    if let Err(err) = result {
+        logging::push(format!("Could not save last track: {err}"));
+    }
+}
+
+fn remember_last_track(s: &mut State, track_id: u64) {
+    let Some(speaker_id) = s.active_speaker().map(|speaker| speaker.id.clone()) else {
+        return;
+    };
+    let last = LastTrack {
+        speaker_id,
+        track_id,
+    };
+    if s.restore.last.as_ref() != Some(&last) {
+        write_last_track(&mut prefs(), Some(&last));
+    }
+    s.restore.last = Some(last);
+    s.restore.status = RestoreStatus::Unknown;
+    s.restore.needs_rebind = false;
+}
+
 fn load_prefs(s: &mut State) {
     let prefs = prefs();
+    s.restore.last = read_last_track(&prefs);
     if let Some(value) = prefs.get::<String>("navidrome_url") {
         s.nav_url.text = value;
     }
@@ -1547,6 +1740,7 @@ impl State {
             duration: track.secs,
             volume: 0.42,
             track_no: (current + 1) as u32,
+            rustonos_track_id: Some(track.id),
         };
 
         match kind {
@@ -1574,6 +1768,7 @@ impl State {
                     duration: 0,
                     volume: 0.42,
                     track_no: 0,
+                    rustonos_track_id: None,
                 };
             }
             "logs" => {
@@ -1702,8 +1897,133 @@ pub fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 
 #[cfg(test)]
-mod shutdown_tests {
+mod tests {
     use super::*;
+
+    fn last_track() -> LastTrack {
+        LastTrack {
+            speaker_id: "uuid:RINCON_TEST".into(),
+            track_id: 42,
+        }
+    }
+
+    fn playback(track_id: Option<u64>) -> Playback {
+        Playback {
+            rustonos_track_id: track_id,
+            ..Playback::default()
+        }
+    }
+
+    fn navidrome_track() -> Track {
+        Track {
+            id: 42,
+            path: "navidrome:song-42".into(),
+            title: "Fresh title".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            secs: 181,
+            ext: "flac".into(),
+            cover_id: Some("cover-42".into()),
+            remote_url: Some("https://navidrome.test/rest/stream?song-42".into()),
+        }
+    }
+
+    #[test]
+    fn restore_uses_fresh_track_after_status_and_library_arrive() {
+        let mut restore = Restore {
+            last: Some(last_track()),
+            ..Restore::default()
+        };
+        let playback = playback(Some(42));
+        assert_eq!(restore.track("uuid:RINCON_TEST", &playback, &[], true), None);
+
+        restore.observe("uuid:RINCON_TEST", &playback);
+        let tracks = [navidrome_track()];
+        let restored = restore
+            .track("uuid:RINCON_TEST", &playback, &tracks, true)
+            .unwrap();
+        assert_eq!(restored.remote_url, tracks[0].remote_url);
+        assert_eq!(restored.cover_id, Some("cover-42".into()));
+    }
+
+    #[test]
+    fn restore_accepts_library_before_status() {
+        let mut restore = Restore {
+            last: Some(last_track()),
+            ..Restore::default()
+        };
+        let tracks = [navidrome_track()];
+        let playback = playback(Some(42));
+        assert_eq!(restore.track("uuid:RINCON_TEST", &playback, &tracks, true), None);
+
+        restore.observe("uuid:RINCON_TEST", &playback);
+        assert_eq!(
+            restore.track("uuid:RINCON_TEST", &playback, &tracks, true),
+            Some(&tracks[0])
+        );
+    }
+
+    #[test]
+    fn restore_rejects_wrong_speaker_and_external_source() {
+        let mut restore = Restore {
+            last: Some(last_track()),
+            status: RestoreStatus::Matching,
+            needs_rebind: true,
+        };
+        let tracks = [navidrome_track()];
+        restore.observe("uuid:RINCON_OTHER", &playback(Some(42)));
+        assert_eq!(
+            restore.track("uuid:RINCON_OTHER", &playback(Some(42)), &tracks, true),
+            None
+        );
+        assert_eq!(restore.status, RestoreStatus::External);
+        assert!(!restore.needs_rebind);
+
+        restore.observe("uuid:RINCON_TEST", &playback(None));
+        assert_eq!(
+            restore.track("uuid:RINCON_TEST", &playback(None), &tracks, true),
+            None
+        );
+    }
+
+    #[test]
+    fn transitional_status_does_not_rearm_rebinding() {
+        let mut restore = Restore {
+            last: Some(last_track()),
+            status: RestoreStatus::Matching,
+            needs_rebind: false,
+        };
+        let tracks = [navidrome_track()];
+        restore.observe("uuid:RINCON_TEST", &playback(None));
+        assert_eq!(restore.status, RestoreStatus::Matching);
+        assert!(!restore.needs_rebind);
+
+        restore.observe("uuid:RINCON_TEST", &playback(Some(42)));
+        assert!(!restore.needs_rebind);
+        assert_eq!(
+            restore.track("uuid:RINCON_TEST", &playback(Some(42)), &tracks, true),
+            Some(&tracks[0])
+        );
+    }
+
+    #[test]
+    fn last_track_preferences_round_trip_and_clear() {
+        let mut prefs = rune::prefs::Prefs::memory();
+        let last = last_track();
+        write_last_track(&mut prefs, Some(&last));
+        assert_eq!(read_last_track(&prefs), Some(last));
+
+        write_last_track(&mut prefs, None);
+        assert_eq!(read_last_track(&prefs), None);
+    }
+
+    #[test]
+    fn invalid_last_track_preferences_are_ignored() {
+        let mut prefs = rune::prefs::Prefs::memory();
+        prefs.set(LAST_SPEAKER_KEY, "uuid:RINCON_TEST").unwrap();
+        prefs.set(LAST_TRACK_KEY, "not-a-number").unwrap();
+        assert_eq!(read_last_track(&prefs), None);
+    }
 
     #[test]
     fn command_tracker_waits_for_completion() {

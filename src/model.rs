@@ -62,6 +62,7 @@ pub struct Playback {
     pub volume: f32,
     /// 1-based queue track number reported by the speaker, 0 when unknown.
     pub track_no: u32,
+    pub rustonos_track_id: Option<u64>,
 }
 
 impl Playback {

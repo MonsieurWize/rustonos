@@ -283,7 +283,9 @@ pub fn status(speaker: &Speaker) -> Result<Playback, String> {
         .and_then(|t| t.parse::<u32>().ok())
         .unwrap_or(0);
     let metadata = text_of(&position, "TrackMetaData").unwrap_or_default();
+    let track_uri = text_of(&position, "TrackURI").unwrap_or_default();
     let (title, artist, album) = parse_didl(&metadata);
+    let rustonos_track_id = parse_rustonos_track_id(&track_uri, &metadata);
 
     // Some players briefly refuse GetVolume with HTTP 500 while they are buffering a
     // stream; keep reporting transport state and let the UI keep its last volume.
@@ -308,7 +310,47 @@ pub fn status(speaker: &Speaker) -> Result<Playback, String> {
         duration,
         volume,
         track_no,
+        rustonos_track_id,
     })
+}
+
+fn parse_media_url(url: &str) -> Option<u64> {
+    let (url, query) = url.split_once('?').unwrap_or((url, ""));
+    if !query.split('&').any(|part| part == "rustonos=1") {
+        return None;
+    }
+    let path = url.split_once("://").map_or(url, |(_, rest)| {
+        rest.split_once('/').map_or("", |(_, path)| path)
+    });
+    path.trim_start_matches('/')
+        .strip_prefix("media/")?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn parse_rustonos_track_id(uri: &str, metadata: &str) -> Option<u64> {
+    if let Ok(doc) = roxmltree::Document::parse(metadata) {
+        if let Some(item) = doc.descendants().find(|node| node.has_tag_name("item")) {
+            if let Some(id) = item
+                .attribute("id")
+                .and_then(|id| id.strip_prefix("rustonos-"))
+                .and_then(|id| id.parse().ok())
+            {
+                return Some(id);
+            }
+            if let Some(id) = item
+                .descendants()
+                .find(|node| node.has_tag_name("res"))
+                .and_then(|node| node.text())
+                .and_then(parse_media_url)
+            {
+                return Some(id);
+            }
+        }
+    }
+    parse_media_url(uri)
 }
 
 /// Reads title / creator / album out of DIDL-Lite metadata.
@@ -771,12 +813,31 @@ mod tests {
         assert_eq!(title, "Blue & Green");
         assert_eq!(artist, "A <B>");
         assert_eq!(album, "LP");
+        assert_eq!(parse_rustonos_track_id("", &xml), Some(7));
         assert!(xml.contains("duration=\"0:03:01\""));
         assert!(
             xml.contains(
                 "protocolInfo=\"http-get:*:audio/mpeg:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000\""
             )
         );
+    }
+
+    #[test]
+    fn rustonos_track_id_survives_rewritten_metadata_and_rejects_external_urls() {
+        let url = "http://192.168.1.2:5555/media/42.mp3?rustonos=1";
+        let rewritten = format!(
+            "<DIDL-Lite><item id=\"Q:0/1\"><res>{url}</res></item></DIDL-Lite>"
+        );
+        assert_eq!(
+            parse_rustonos_track_id("x-rincon-queue:RINCON_TEST#0", &rewritten),
+            Some(42)
+        );
+        assert_eq!(parse_rustonos_track_id(url, "NOT_IMPLEMENTED"), Some(42));
+        assert_eq!(
+            parse_rustonos_track_id("http://other.test/media/42.mp3", ""),
+            None
+        );
+        assert_eq!(parse_rustonos_track_id("x-rincon-queue:TEST#0", ""), None);
     }
 
     #[test]

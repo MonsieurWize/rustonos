@@ -77,7 +77,10 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
 5. **Now playing** shows album art (or artwork derived from the track), the seek bar, transport
    buttons and volume. **Queue** shows the current playback queue: one item for a directly played
    library track, or the random selection. Clicking a queued track jumps to it. **Clear queue**
-   stops the speaker and empties the queue.
+   stops the speaker and empties the queue. After a restart, Rustonos restores only the last track
+   and its cover once the speaker status and library/Navidrome sync are available. The first Play
+   rebuilds the temporary media URL and starts that track from the beginning; the full queue and
+   playback position are not restored.
 6. **To play the PC's own sound on Sonos** (Windows), tick the checkbox at the bottom of the
    sidebar. Everything playing on the PC's default output device now streams to the selected
    speaker; untick it to stop, or start a library track to return to normal playback. Switching
