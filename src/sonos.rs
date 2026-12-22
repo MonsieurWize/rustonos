@@ -334,6 +334,13 @@ pub fn parse_didl(xml: &str) -> (String, String, String) {
     )
 }
 
+/// Builds the queue URI expected by Sonos. Device descriptions use a `uuid:` UDN,
+/// while `x-rincon-queue` expects the bare RINCON identifier.
+fn queue_uri(speaker_id: &str) -> String {
+    let id = speaker_id.strip_prefix("uuid:").unwrap_or(speaker_id);
+    format!("x-rincon-queue:{id}#0")
+}
+
 /// Replaces the speaker queue with `tracks`, starts at `start` (zero-based) and plays.
 /// `urls[i]` must be the media-server URL for `tracks[i]`.
 pub fn play_queue(
@@ -361,13 +368,13 @@ pub fn play_queue(
         );
         av(speaker, "AddURIToQueue", &args)?;
     }
-    let queue_uri = format!("x-rincon-queue:{}#0", speaker.id);
+    let uri = queue_uri(&speaker.id);
     av(
         speaker,
         "SetAVTransportURI",
         &format!(
             "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
-            escape_xml(&queue_uri)
+            escape_xml(&uri)
         ),
     )?;
     seek_track(speaker, start + 1)?;
@@ -617,6 +624,18 @@ mod tests {
         assert_eq!(
             sp.rc_control,
             "http://192.168.1.30:1400/MediaRenderer/RenderingControl/Control"
+        );
+    }
+
+    #[test]
+    fn queue_uri_uses_bare_rincon_id() {
+        assert_eq!(
+            queue_uri("uuid:RINCON_000E58A9B7A401400"),
+            "x-rincon-queue:RINCON_000E58A9B7A401400#0"
+        );
+        assert_eq!(
+            queue_uri("RINCON_000E58A9B7A401400"),
+            "x-rincon-queue:RINCON_000E58A9B7A401400#0"
         );
     }
 
