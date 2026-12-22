@@ -9,10 +9,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
@@ -30,7 +30,6 @@ enum MediaEntry {
     Remote { url: String, ext: String },
 }
 
-#[derive(Clone)]
 pub struct MediaServer {
     port: u16,
     stream_port: u16,
@@ -38,12 +37,18 @@ pub struct MediaServer {
     ip: Arc<RwLock<IpAddr>>,
     files: Arc<Mutex<HashMap<u64, MediaEntry>>>,
     stream: Arc<AudioStream>,
+    server: Option<Arc<Server>>,
+    stream_listener: Option<Arc<TcpListener>>,
+    closed: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl MediaServer {
     pub fn start() -> Result<Self, String> {
-        let server = Server::http(SocketAddr::from(([0, 0, 0, 0], 0)))
-            .map_err(|e| format!("Media server could not bind: {e}"))?;
+        let server = Arc::new(
+            Server::http(SocketAddr::from(([0, 0, 0, 0], 0)))
+                .map_err(|e| format!("Media server could not bind: {e}"))?,
+        );
         let port = server
             .server_addr()
             .to_ip()
@@ -60,12 +65,23 @@ impl MediaServer {
             .local_addr()
             .map_err(|e| format!("Audio stream server has no TCP address: {e}"))?
             .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Audio stream server could not be made nonblocking: {e}"))?;
+        let listener = Arc::new(listener);
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
 
         let worker = files.clone();
-        thread::Builder::new()
+        let worker_server = Arc::clone(&server);
+        let worker_closed = Arc::clone(&closed);
+        let media_worker = thread::Builder::new()
             .name("rustonos-media".into())
             .spawn(move || {
-                for request in server.incoming_requests() {
+                for request in worker_server.incoming_requests() {
+                    if worker_closed.load(Ordering::Acquire) {
+                        break;
+                    }
                     let worker = worker.clone();
                     // Range responses stream from disk; a dead client just ends this thread.
                     let _ = thread::Builder::new()
@@ -74,20 +90,45 @@ impl MediaServer {
                 }
             })
             .map_err(|e| format!("Media server thread failed: {e}"))?;
+        workers.push(media_worker);
 
         let accept_stream = Arc::clone(&stream);
-        thread::Builder::new()
+        let accept_listener = Arc::clone(&listener);
+        let accept_closed = Arc::clone(&closed);
+        let stream_worker = match thread::Builder::new()
             .name("rustonos-stream".into())
             .spawn(move || {
-                for connection in listener.incoming() {
-                    let Ok(connection) = connection else { continue };
-                    let audio = Arc::clone(&accept_stream);
-                    let _ = thread::Builder::new()
-                        .name("rustonos-stream-conn".into())
-                        .spawn(move || serve_stream(connection, &audio));
+                while !accept_closed.load(Ordering::Acquire) {
+                    match accept_listener.accept() {
+                        Ok((connection, _)) => {
+                            if accept_closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let audio = Arc::clone(&accept_stream);
+                            let _ = thread::Builder::new()
+                                .name("rustonos-stream-conn".into())
+                                .spawn(move || serve_stream(connection, &audio));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
                 }
-            })
-            .map_err(|e| format!("Audio stream thread failed: {e}"))?;
+            }) {
+            Ok(worker) => worker,
+            Err(err) => {
+                closed.store(true, Ordering::Release);
+                server.unblock();
+                for worker in workers.drain(..) {
+                    let _ = worker.join();
+                }
+                return Err(format!("Audio stream thread failed: {err}"));
+            }
+        };
+        workers.push(stream_worker);
 
         let ip = network::choose(&network::interfaces(), None).ip;
         Ok(Self {
@@ -96,7 +137,32 @@ impl MediaServer {
             ip: Arc::new(RwLock::new(ip)),
             files,
             stream,
+            server: Some(server),
+            stream_listener: Some(listener),
+            closed,
+            workers,
         })
+    }
+
+    /// Stops accepting new connections and wakes active audio readers. The listener sockets are
+    /// released once their accept threads have finished.
+    pub fn shutdown(&mut self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let server = self.server.take();
+        let listener = self.stream_listener.take();
+        if let Some(server) = &server {
+            server.unblock();
+        }
+        self.stream.close();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        drop(server);
+        drop(listener);
+        wait_for_port_closed(self.port);
+        wait_for_port_closed(self.stream_port);
     }
 
     /// Changes the card IP used in URLs handed to speakers.
@@ -154,6 +220,34 @@ impl MediaServer {
     /// Live stream URL on the selected network card.
     pub fn stream_url(&self) -> String {
         format!("http://{}:{}/stream.wav", self.current_ip(), self.stream_port)
+    }
+}
+
+impl Drop for MediaServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// tiny_http closes its listening socket on an internal accept thread after `Server::drop`.
+/// Give that thread a brief bounded opportunity to finish before reporting shutdown complete.
+fn wait_for_port_closed(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(_) => return,
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -642,6 +736,59 @@ mod http_tests {
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).unwrap();
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn shutdown_releases_media_and_stream_listeners() {
+        let mut server = MediaServer::start().unwrap();
+        let media_port = server.port;
+        let stream_port = server.stream_port;
+
+        server.shutdown();
+
+        assert!(
+            TcpStream::connect(("127.0.0.1", media_port)).is_err(),
+            "media port {media_port} is still accepting connections"
+        );
+        assert!(
+            TcpStream::connect(("127.0.0.1", stream_port)).is_err(),
+            "stream port {stream_port} is still accepting connections"
+        );
+    }
+
+    #[test]
+    fn shutdown_ends_an_active_live_stream() {
+        let mut server = MediaServer::start().unwrap();
+        let stream = server.stream();
+        let generation = stream.begin();
+        stream.push(generation, &[0u8; 64]);
+
+        let mut client = TcpStream::connect(("127.0.0.1", server.stream_port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(
+                b"GET /stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let done = line == "\r\n" || line == "\n";
+            headers.push_str(&line);
+            if done {
+                break;
+            }
+        }
+        assert!(headers.starts_with("HTTP/1.0 200"), "{headers}");
+
+        server.shutdown();
+
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).unwrap();
     }
 
     #[test]

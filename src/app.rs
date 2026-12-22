@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::task;
 use rune::{AppHandle, FileDialogOptions, Image, ImageCache, Latest, TextEdit, Tx, Waker};
@@ -17,6 +19,47 @@ use crate::navidrome;
 use crate::network;
 use crate::server::MediaServer;
 use crate::sonos;
+
+/// Tracks blocking Sonos commands independently of Rune's UI updates. The quit cleanup can wait
+/// for this count without needing to join threads owned by Rune's shared task pool.
+#[derive(Default)]
+struct CommandTracker {
+    pending: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl CommandTracker {
+    fn start(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending += 1;
+    }
+
+    fn finish(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        self.idle.notify_all();
+    }
+
+    fn is_idle(&self) -> bool {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) == 0
+    }
+
+    fn wait_for_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while *pending > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self
+                .idle
+                .wait_timeout(pending, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            pending = next;
+        }
+    }
+}
 
 pub struct State {
     pub handle: AppHandle<State>,
@@ -82,6 +125,10 @@ pub struct State {
     /// Speaker commands currently in flight; status polling pauses so stale state
     /// cannot overwrite optimistic updates.
     pub pending: usize,
+    /// Shared with command workers so queued work can be skipped and expected shutdown errors
+    /// can be distinguished from real command failures.
+    close_requested: Arc<AtomicBool>,
+    commands: Arc<CommandTracker>,
 
     // View.
     pub tab: Tab,
@@ -151,6 +198,8 @@ impl State {
             desktop_enabled: false,
             desktop_capture: None,
             pending: 0,
+            close_requested: Arc::new(AtomicBool::new(false)),
+            commands: Arc::new(CommandTracker::default()),
             tab: Tab::NowPlaying,
             settings_open: false,
             logs: logging::snapshot(),
@@ -166,6 +215,10 @@ impl State {
 
     pub fn active_speaker(&self) -> Option<&Speaker> {
         self.active.and_then(|i| self.speakers.get(i))
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.close_requested.load(Ordering::Acquire)
     }
 
     pub fn toast(&mut self, message: impl Into<String>) {
@@ -198,6 +251,9 @@ impl State {
     }
 
     fn request_covers(&mut self, tracks: &[Track]) {
+        if self.is_shutting_down() {
+            return;
+        }
         let Some(config) = self.nav_config.clone() else {
             return;
         };
@@ -222,11 +278,19 @@ impl State {
         }
         let pending_ids = batch.clone();
         let handle = self.handle.clone();
+        let closing = Arc::clone(&self.close_requested);
         let spawned = task::spawn("cover art", move || {
             for id in batch {
+                if closing.load(Ordering::Acquire) {
+                    break;
+                }
                 let result = navidrome::fetch_cover(&config, &id, 400);
                 let key = id.clone();
+                let update_closing = Arc::clone(&closing);
                 handle.update(move |s: &mut State, tx: &mut Tx| {
+                    if update_closing.load(Ordering::Acquire) {
+                        return;
+                    }
                     s.cover_pending.remove(&key);
                     match result {
                         Ok(bytes) => {
@@ -255,6 +319,9 @@ impl State {
     }
 
     pub fn start_scan(&mut self) {
+        if self.is_shutting_down() {
+            return;
+        }
         self.scanning = true;
         let interface = self.network.interface.as_ref().map(|iface| iface.ip);
         self.scan.request(interface, sonos::discover);
@@ -270,7 +337,7 @@ impl State {
     }
 
     pub fn start_library_scan(&mut self) {
-        if self.library_loading {
+        if self.is_shutting_down() || self.library_loading {
             return;
         }
         self.library_loading = true;
@@ -278,6 +345,9 @@ impl State {
     }
 
     pub fn request_status(&mut self) {
+        if self.is_shutting_down() {
+            return;
+        }
         let Some(speaker) = self.active_speaker().cloned() else {
             return;
         };
@@ -314,7 +384,7 @@ pub fn setup(s: &mut State, waker: Waker) {
 /// Called at the start of every frame. Returns true when state changed.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.frame = now;
-    if s.demo {
+    if s.demo || s.is_shutting_down() {
         return false;
     }
     let mut changed = false;
@@ -496,6 +566,62 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Starts shutdown only after Rune has accepted the quit. This avoids leaving the app in a
+/// closing state if a Windows session-end request is refused by another application.
+pub fn on_quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
+    let first = !s.close_requested.swap(true, Ordering::AcqRel);
+    s.scan.cancel();
+    s.library_scan.cancel();
+    s.nav_scan.cancel();
+    s.nav_random.cancel();
+    s.status.cancel();
+    if first {
+        logging::push("Rustonos closing");
+    }
+
+    let speaker = if s.demo {
+        None
+    } else {
+        s.active_speaker().cloned()
+    };
+    let capture = s.desktop_capture.take();
+    let capture_was_on = s.desktop_enabled || capture.is_some();
+    s.desktop_enabled = false;
+    let server = s.server.take();
+    let commands = Arc::clone(&s.commands);
+    let spawned = std::thread::Builder::new()
+        .name("rustonos-shutdown".into())
+        .spawn(move || {
+            if let Some(capture) = capture {
+                capture.stop();
+            }
+            if capture_was_on {
+                logging::push("PC audio capture stopped");
+            }
+
+            // Do not wait forever for a slow SOAP request. If a command is still running, skip
+            // the best-effort Stop rather than racing it; closing the media server still ends the
+            // stream and the process teardown closes any remaining sockets.
+            commands.wait_for_idle(Duration::from_secs(2));
+            if commands.is_idle() {
+                if let Some(speaker) = speaker {
+                    // Stopping is best-effort during exit. In particular, do not log a second
+                    // network error when the speaker or the old command is already gone.
+                    let _ = sonos::stop(&speaker);
+                }
+            }
+            if let Some(mut server) = server {
+                server.shutdown();
+            }
+            logging::push("Rustonos stopped");
+            cleanup.finish();
+        });
+    if let Err(err) = spawned {
+        // Dropping the failed closure also drops `cleanup`, releasing Rune's quit barrier.
+        logging::push(format!("Could not start application shutdown: {err}"));
+    }
+}
+
 fn stop_desktop_capture(s: &mut State) {
     let was_on = s.desktop_enabled || s.desktop_capture.is_some();
     s.desktop_enabled = false;
@@ -534,6 +660,9 @@ pub fn short_error(err: &str) -> String {
 
 /// Picks the speaker with index `index` and starts polling it.
 pub fn select_speaker(s: &mut State, index: usize, tx: &mut Tx) {
+    if s.is_shutting_down() {
+        return;
+    }
     if index >= s.speakers.len() || s.active == Some(index) {
         return;
     }
@@ -548,9 +677,18 @@ pub fn select_speaker(s: &mut State, index: usize, tx: &mut Tx) {
     s.active = Some(index);
     s.reset_playback_view();
     if let Some(old) = previous {
-        let _ = task::spawn("stop PC audio", move || {
-            let _ = sonos::stop(&old);
+        let closing = Arc::clone(&s.close_requested);
+        let commands = Arc::clone(&s.commands);
+        s.commands.start();
+        let spawned = task::spawn("stop PC audio", move || {
+            if !closing.load(Ordering::Acquire) {
+                let _ = sonos::stop(&old);
+            }
+            commands.finish();
         });
+        if spawned.is_err() {
+            s.commands.finish();
+        }
     }
     if was_desktop {
         start_desktop_audio(s);
@@ -621,15 +759,31 @@ fn run_command<F>(s: &mut State, label: &'static str, command: F)
 where
     F: FnOnce(Speaker) -> Result<(), String> + Send + 'static,
 {
+    if s.is_shutting_down() {
+        return;
+    }
     let Some(speaker) = s.active_speaker().cloned() else {
         s.toast("Select a Sonos speaker first.");
         return;
     };
     let handle = s.handle.clone();
+    let closing = Arc::clone(&s.close_requested);
+    let update_closing = Arc::clone(&closing);
+    let commands = Arc::clone(&s.commands);
+    s.commands.start();
     s.pending += 1;
     let spawned = task::spawn(label, move || {
-        let result = command(speaker);
+        // A command still queued in Rune's task pool must not reach the speaker after quit.
+        let result = if closing.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            command(speaker)
+        };
+        commands.finish();
         handle.update(move |s: &mut State, tx: &mut Tx| {
+            if update_closing.load(Ordering::Acquire) {
+                return;
+            }
             s.pending = s.pending.saturating_sub(1);
             if let Err(err) = result {
                 logging::push(format!("Sonos command {label} failed: {err}"));
@@ -640,6 +794,7 @@ where
         });
     });
     if let Err(err) = spawned {
+        s.commands.finish();
         s.pending = s.pending.saturating_sub(1);
         s.toast(format!("Could not start {label}: {err}"));
     }
@@ -652,17 +807,22 @@ fn media_urls(s: &State, tracks: &[Track]) -> Option<Vec<String>> {
 
 /// Sends `queue` to the active speaker, starting at 0-based `index`.
 pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
+    if s.is_shutting_down() {
+        return;
+    }
     if queue.is_empty() || index >= queue.len() {
         return;
     }
     if s.desktop_enabled || s.desktop_capture.is_some() {
         stop_desktop_capture(s);
     }
-    let Some(server) = s.server.clone() else {
+    if s.server.is_none() {
         s.toast("Local media server is not running. Restart Rustonos.");
         return;
-    };
-    server.register(&queue);
+    }
+    if let Some(server) = s.server.as_ref() {
+        server.register(&queue);
+    }
     let Some(urls) = media_urls(s, &queue) else {
         return;
     };
@@ -746,6 +906,9 @@ pub fn request_queue_covers(s: &mut State, range: std::ops::Range<usize>) {
 /// Shuffles the whole library (or asks Navidrome for random songs across its catalogue) and plays
 /// up to one Sonos queue worth of tracks.
 pub fn play_random(s: &mut State, tx: &mut Tx) {
+    if s.is_shutting_down() {
+        return;
+    }
     if s.random_loading {
         return;
     }
@@ -891,6 +1054,9 @@ pub fn clear_logs(s: &mut State, tx: &mut Tx) {
 
 /// Sidebar checkbox: play this PC's sound on the active Sonos instead of the library.
 pub fn toggle_desktop_audio(s: &mut State, tx: &mut Tx) {
+    if s.is_shutting_down() {
+        return;
+    }
     if s.desktop_enabled || s.desktop_capture.is_some() {
         stop_desktop_audio(s);
     } else {
@@ -900,19 +1066,23 @@ pub fn toggle_desktop_audio(s: &mut State, tx: &mut Tx) {
 }
 
 fn start_desktop_audio(s: &mut State) {
-    if s.desktop_enabled {
+    if s.is_shutting_down() || s.desktop_enabled {
         return;
     }
     let Some(speaker) = s.active_speaker().cloned() else {
         s.toast("Select a Sonos speaker first.");
         return;
     };
-    let Some(server) = s.server.clone() else {
+    let Some((stream, url)) = s
+        .server
+        .as_ref()
+        .map(|server| (server.stream(), server.stream_url()))
+    else {
         s.toast("Local media server is not running. Restart Rustonos.");
         return;
     };
     logging::push(format!("PC audio: starting on {} ({})", speaker.room, speaker.model));
-    match desktop::Capture::start(server.stream()) {
+    match desktop::Capture::start(stream) {
         Ok(capture) => {
             s.desktop_capture = Some(capture);
             s.desktop_enabled = true;
@@ -930,7 +1100,6 @@ fn start_desktop_audio(s: &mut State) {
                 volume: s.volume,
                 track_no: 0,
             };
-            let url = server.stream_url();
             logging::push(format!("PC audio stream URL: {url}"));
             send_desktop_stream(s, speaker, url);
         }
@@ -956,11 +1125,26 @@ fn stop_desktop_audio(s: &mut State) {
 }
 
 fn send_desktop_stream(s: &mut State, speaker: Speaker, url: String) {
+    if s.is_shutting_down() {
+        return;
+    }
     let handle = s.handle.clone();
+    let closing = Arc::clone(&s.close_requested);
+    let update_closing = Arc::clone(&closing);
+    let commands = Arc::clone(&s.commands);
+    s.commands.start();
     s.pending += 1;
     let spawned = task::spawn("PC audio", move || {
-        let result = sonos::play_stream(&speaker, &url);
+        let result = if closing.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            sonos::play_stream(&speaker, &url, &closing)
+        };
+        commands.finish();
         handle.update(move |s: &mut State, tx: &mut Tx| {
+            if update_closing.load(Ordering::Acquire) {
+                return;
+            }
             s.pending = s.pending.saturating_sub(1);
             if let Err(err) = result {
                 logging::push(format!("PC audio play_stream failed: {err}"));
@@ -980,10 +1164,13 @@ fn send_desktop_stream(s: &mut State, speaker: Speaker, url: String) {
         });
     });
     if let Err(err) = spawned {
+        s.commands.finish();
         s.pending = s.pending.saturating_sub(1);
-        logging::push(format!("PC audio task failed: {err}"));
-        stop_desktop_capture(s);
-        s.toast(format!("Could not start PC audio: {err}"));
+        if !s.is_shutting_down() {
+            logging::push(format!("PC audio task failed: {err}"));
+            stop_desktop_capture(s);
+            s.toast(format!("Could not start PC audio: {err}"));
+        }
     }
 }
 
@@ -1064,6 +1251,9 @@ fn save_network_pref(s: &State) {
 }
 
 fn begin_navidrome_scan(s: &mut State) {
+    if s.is_shutting_down() {
+        return;
+    }
     let Some(config) = saved_navidrome_config(s) else {
         s.toast("Enter the Navidrome server URL, username and password.");
         return;
@@ -1127,14 +1317,18 @@ pub fn add_music_dialog(_s: &mut State, tx: &mut Tx) {
 
 /// Reads tags and adds audio files (or folders) to the library.
 pub fn import_paths(s: &mut State, paths: Vec<PathBuf>) {
-    if paths.is_empty() || s.importing {
+    if s.is_shutting_down() || paths.is_empty() || s.importing {
         return;
     }
     s.importing = true;
     let handle = s.handle.clone();
+    let closing = Arc::clone(&s.close_requested);
     let spawned = task::spawn("import music", move || {
         let found = library::tracks_from_paths(paths);
         handle.update(move |s: &mut State, tx: &mut Tx| {
+            if closing.load(Ordering::Acquire) {
+                return;
+            }
             s.importing = false;
             if let Some(server) = &s.server {
                 server.register(&found);
@@ -1505,4 +1699,25 @@ pub fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn command_tracker_waits_for_completion() {
+        let tracker = Arc::new(CommandTracker::default());
+        tracker.start();
+        let worker_tracker = Arc::clone(&tracker);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            worker_tracker.finish();
+        });
+
+        tracker.wait_for_idle(Duration::from_secs(1));
+
+        assert!(tracker.is_idle());
+        worker.join().unwrap();
+    }
 }

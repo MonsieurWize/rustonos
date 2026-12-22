@@ -99,6 +99,15 @@ impl AudioStream {
         }
     }
 
+    /// Closes the stream for good, including readers that outlive a capture session.
+    pub fn close(&self) {
+        let mut st = self.lock();
+        st.active = false;
+        st.history.clear();
+        st.clients.clear();
+        self.cv.notify_all();
+    }
+
     /// Unexpected capture failure; remembers the reason so the UI can report it.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn fail(&self, generation: u64, message: String) {

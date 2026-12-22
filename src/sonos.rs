@@ -2,6 +2,7 @@
 //! RenderingControl SOAP calls.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -428,8 +429,16 @@ pub fn play(speaker: &Speaker) -> Result<(), String> {
     Ok(())
 }
 
-/// Points the speaker at Rustonos's live PC-audio stream and starts it.
-pub fn play_stream(speaker: &Speaker, url: &str) -> Result<(), String> {
+/// Points the speaker at Rustonos's live PC-audio stream and starts it. `closing` is set during
+/// application shutdown; expected network errors at that point are not logged as command failures.
+pub fn play_stream(
+    speaker: &Speaker,
+    url: &str,
+    closing: &AtomicBool,
+) -> Result<(), String> {
+    if closing.load(Ordering::Acquire) {
+        return Err("application is shutting down".into());
+    }
     let agent = slow_agent();
     logging::push(format!(
         "Sonos {}: SetAVTransportURI {}",
@@ -445,11 +454,16 @@ pub fn play_stream(speaker: &Speaker, url: &str) -> Result<(), String> {
             escape_xml(url)
         ),
     ) {
-        logging::push(format!(
-            "Sonos {}: SetAVTransportURI failed: {err}",
-            speaker.room
-        ));
+        if !closing.load(Ordering::Acquire) {
+            logging::push(format!(
+                "Sonos {}: SetAVTransportURI failed: {err}",
+                speaker.room
+            ));
+        }
         return Err(err);
+    }
+    if closing.load(Ordering::Acquire) {
+        return Err("application is shutting down".into());
     }
     logging::push(format!(
         "Sonos {}: SetAVTransportURI accepted, sending Play",
@@ -462,10 +476,15 @@ pub fn play_stream(speaker: &Speaker, url: &str) -> Result<(), String> {
         "<InstanceID>0</InstanceID><Speed>1</Speed>",
     ) {
         Ok(_) => {
-            logging::push(format!("Sonos {}: Play accepted", speaker.room));
+            if !closing.load(Ordering::Acquire) {
+                logging::push(format!("Sonos {}: Play accepted", speaker.room));
+            }
             Ok(())
         }
         Err(err) => {
+            if closing.load(Ordering::Acquire) {
+                return Err(err);
+            }
             // Sonos may stop answering Play until it has opened and buffered the stream.
             let state = av(speaker, "GetTransportInfo", "<InstanceID>0</InstanceID>")
                 .ok()

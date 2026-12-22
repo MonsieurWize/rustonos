@@ -18,6 +18,8 @@ mod server;
 mod sonos;
 mod ui;
 
+use std::time::Duration;
+
 use rune::{App, AppSpec, Titlebar};
 
 use crate::app::State;
@@ -58,7 +60,9 @@ fn main() {
     rune::set_app_icon_resource(1);
     #[cfg(not(windows))]
     let _ = rune::set_app_icon(ui::APP_ICON_PNG);
-    let app = App::new(spec).titlebar(Titlebar::new(ui::TITLEBAR_H));
+    let app = App::new(spec)
+        .titlebar(Titlebar::new(ui::TITLEBAR_H))
+        .on_quit_cleanup(Duration::from_secs(8), app::on_quit_cleanup);
     let handle = app.handle();
     app.init(move || State::new(handle)).run();
 }

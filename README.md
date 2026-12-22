@@ -95,7 +95,8 @@ Shortcuts:
 Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows theme.
 
 > Keep Rustonos open while music plays. Sonos streams the files directly from your PC through
-> Rustonos's local HTTP server, so closing the app stops playback after the current buffer.
+> Rustonos's local HTTP server. On exit, Rustonos waits briefly for in-flight commands, asks the
+> active speaker to stop when possible, and closes its local media and audio-stream servers.
 
 ## How it works
 
