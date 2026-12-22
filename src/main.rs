@@ -48,12 +48,11 @@ fn main() {
         ..AppSpec::new("Rustonos", (1180.0, 760.0), || unreachable!(), ui::view)
     };
     rune::set_app_id("dev.rustonos.app");
-    // The Windows build embeds the .ico as resource 1 (see build.rs); Linux and
-    // other desktop targets pass the PNG straight to Rune.
+    // The Windows executable embeds the .ico as resource 1 (see build.rs) for Explorer,
+    // and every platform hands Rune the PNG for the window/taskbar/Alt+Tab icon.
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
-    #[cfg(not(windows))]
-    let _ = rune::set_app_icon(ui::LOGO_PNG);
+    let _ = rune::set_app_icon(ui::APP_ICON_PNG);
     let app = App::new(spec).titlebar(Titlebar::new(ui::TITLEBAR_H));
     let handle = app.handle();
     app.init(move || State::new(handle)).run();

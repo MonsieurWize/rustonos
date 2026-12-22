@@ -170,7 +170,7 @@ impl State {
     pub fn set_waker(&mut self, waker: Waker) {
         if self.images.is_none() {
             let cache = ImageCache::new(waker.clone());
-            self.logo = Some(cache.load_scaled(crate::ui::LOGO_PNG, 30.0, 3.0));
+            self.logo = Some(cache.load_scaled(crate::ui::APP_ICON_PNG, 30.0, 3.0));
             self.images = Some(cache);
         }
         self.scan.set_waker(waker.clone());

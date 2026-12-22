@@ -14,8 +14,8 @@ use crate::model::{Tab, Track, clock, hash_str};
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
 pub const TITLEBAR_H: f32 = 34.0;
 
-/// The app icon, shared by the sidebar brand and the OS window/taskbar icon.
-pub const LOGO_PNG: &[u8] = include_bytes!("../assets/rustonos.png");
+/// The app icon (transparent corners), shared by the sidebar brand and the OS window/taskbar icon.
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/rustonos-icon.png");
 const LOGO_SIZE: f32 = 30.0;
 
 // ---------------------------------------------------------------------------
