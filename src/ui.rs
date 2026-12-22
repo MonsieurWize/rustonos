@@ -14,6 +14,10 @@ use crate::model::{Tab, Track, clock, hash_str};
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
 pub const TITLEBAR_H: f32 = 34.0;
 
+/// The app icon, shared by the sidebar brand and the OS window/taskbar icon.
+pub const LOGO_PNG: &[u8] = include_bytes!("../assets/rustonos.png");
+const LOGO_SIZE: f32 = 30.0;
+
 // ---------------------------------------------------------------------------
 // Type scale
 // ---------------------------------------------------------------------------
@@ -395,7 +399,7 @@ fn sidebar(s: &State, p: &Palette, insets: ChromeInsets) -> El {
         .gap(10.0)
         .items_center()
         .window_drag()
-        .child(logo(p))
+        .child(logo(s, p))
         .child(
             col()
                 .gap(0.0)
@@ -604,10 +608,16 @@ fn desktop_toggle(s: &State, p: &Palette) -> El {
         )
 }
 
-fn logo(p: &Palette) -> El {
+fn logo(s: &State, p: &Palette) -> El {
+    if let Some(image) = &s.logo {
+        return el()
+            .size(LOGO_SIZE, LOGO_SIZE)
+            .radius(8.0)
+            .pixels_fit(image.pixels(), SurfaceFit::Fill);
+    }
     row()
-        .size(30.0, 30.0)
-        .radius(9.0)
+        .size(LOGO_SIZE, LOGO_SIZE)
+        .radius(8.0)
         .gradient(p.accent, oklch(0.62, 0.17, 38.0))
         .center()
         .items_center()

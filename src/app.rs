@@ -51,6 +51,7 @@ pub struct State {
     pub random_loading: bool,
     /// Rune's decoded album art, keyed by Navidrome `coverArt` id.
     pub images: Option<ImageCache>,
+    pub logo: Option<Image>,
     pub covers: HashMap<String, Image>,
     cover_pending: HashSet<String>,
     cover_failed: HashSet<String>,
@@ -118,6 +119,7 @@ impl State {
             nav_random: Latest::default(),
             random_loading: false,
             images: None,
+            logo: None,
             covers: HashMap::new(),
             cover_pending: HashSet::new(),
             cover_failed: HashSet::new(),
@@ -167,7 +169,9 @@ impl State {
 
     pub fn set_waker(&mut self, waker: Waker) {
         if self.images.is_none() {
-            self.images = Some(ImageCache::new(waker.clone()));
+            let cache = ImageCache::new(waker.clone());
+            self.logo = Some(cache.load_scaled(crate::ui::LOGO_PNG, 30.0, 3.0));
+            self.images = Some(cache);
         }
         self.scan.set_waker(waker.clone());
         self.library_scan.set_waker(waker.clone());
