@@ -9,6 +9,9 @@ license = "MIT"
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "5829e585e00e5fc57e385350ac45af458e11abe5", features = ["native-file-dialog"] }
 ureq = { version = "=2.12.1", default-features = false }
+ureq-tls = { package = "ureq", version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+md5 = "=0.8.1"
 tiny_http = "0.12"
 roxmltree = "0.21"
 dirs = "7"

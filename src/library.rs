@@ -152,6 +152,8 @@ pub fn track_from_path(path: &Path) -> Track {
         album,
         secs,
         ext,
+        cover_id: None,
+        remote_url: None,
     }
 }
 

@@ -10,9 +10,16 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
 ## What it does
 
 - **Finds Sonos players** on your network automatically (SSDP) and lists each room in the sidebar.
-- **Builds a library** from your Music folder, or from files and folders you add or drop on the window.
+- **Builds a library** from your Music folder, from files and folders you add or drop on the
+  window, and optionally from a **Navidrome (Subsonic) server**. Press **Navidrome** in the
+  Library to enter the server URL, username and password: the whole catalogue is loaded with its
+  album covers, which also appear on Now playing. Settings are saved locally in `prefs.json`.
 - **Plays on Sonos**: Rustonos embeds a small HTTP media server, gives the speaker a local URL for
-  each track and drives playback over UPnP AVTransport and RenderingControl.
+  each track and drives playback over UPnP AVTransport and RenderingControl. Navidrome tracks are
+  proxied through this server, with Range requests forwarded so seeking works.
+- **Random play**: the **Lire aléatoire** button shuffles the whole library, or asks Navidrome for
+  random songs across its entire catalogue. Libraries larger than one Sonos queue are capped to
+  150 tracks; if Navidrome cannot be reached it falls back to shuffling the local library.
 - **Controls the speaker**: play/pause, previous/next, seek, volume, and the Sonos queue, with
   status refreshed once a second.
 - **Plays all PC sound on Sonos** (Windows): tick **Use Sonos for PC audio** at the bottom of the
@@ -56,11 +63,16 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
    OGG/Opus and WMA are included.
 3. **Click a track** to play it. The tracks visible in the library (respecting the search field)
    become the Sonos queue, starting at that track. Libraries larger than 150 tracks are queued as a
-   150-track window around the chosen track so playback starts quickly.
-4. **Now playing** shows artwork derived from the track, the seek bar, transport buttons and
-   volume. **Queue** shows every queued track; clicking one jumps to it. **Clear queue** stops the
-   speaker and empties the queue.
-5. **To play the PC's own sound on Sonos** (Windows), tick the checkbox at the bottom of the
+   150-track window around the chosen track so playback starts quickly. **Lire aléatoire** plays a
+   random selection from the whole library (or from the connected Navidrome catalogue).
+4. **Navidrome**: open the Library, press **Navidrome**, fill in the server URL (for example
+   `http://192.168.1.10:4533`), username and password, then **Connect**. Rustonos reads all songs
+   and album art and adds them to the library next to local tracks; **Sync** refreshes them, and
+   **Lire aléatoire** asks Navidrome for random songs even if you did not sync the whole library.
+5. **Now playing** shows album art (or artwork derived from the track), the seek bar, transport
+   buttons and volume. **Queue** shows every queued track; clicking one jumps to it. **Clear queue**
+   stops the speaker and empties the queue.
+6. **To play the PC's own sound on Sonos** (Windows), tick the checkbox at the bottom of the
    sidebar. Everything playing on the PC's default output device now streams to the selected
    speaker; untick it to stop, or start a library track to return to normal playback. Switching
    speakers keeps streaming to the new room.
@@ -88,7 +100,12 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
   metadata → `SetAVTransportURI` to `x-rincon-queue:<UDN>#0` → `Seek TRACK_NR` → `Play`.
 - **Media server**: an embedded `tiny_http` server bound on a random port serves
   `/media/<id>.<ext>` with byte-range support, `206 Partial Content` and DLNA headers so Sonos can
-  stream and seek. URLs use this PC's LAN IPv4 address.
+  stream and seek. URLs use this PC's LAN IPv4 address. Navidrome tracks are proxied from the
+  Subsonic `stream` endpoint through the same server, forwarding `Range` requests.
+- **Navidrome**: the Subsonic XML API (`ping`, `search3` with an album-list fallback,
+  `getRandomSongs`, `getCoverArt`) is called over HTTP or HTTPS (rustls) with salted MD5 token
+  authentication, so the password never appears in a URL. Cover art is fetched in background tasks
+  and decoded by Rune's image cache; the password is stored in the app's local preferences.
 - **Status**: `GetTransportInfo`, `GetPositionInfo` and `GetVolume` are polled about once a second
   while idle between commands; polling pauses while a command is in flight so stale state cannot
   overwrite the UI.
@@ -101,8 +118,8 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
 
 ## Limits
 
-- Local files and this PC's system audio only: no Spotify, AirPlay, line-in, grouping, or Sonos
-  cloud features.
+- Local files, a Navidrome/Subsonic server and this PC's system audio only: no Spotify, AirPlay,
+  line-in, grouping, or Sonos cloud features.
 - PC audio capture is Windows-only and follows the default playback device that was active when
   it was enabled.
 - The PC running Rustonos must stay awake and on the same network as the speakers; a VPN or a
@@ -126,9 +143,9 @@ cargo run -- --snap now.png --scene now --size 1180x760
 cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 ```
 
-Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `queue`, `empty`, `library-empty`,
-`search-empty`, `no-speakers`, `toast`, `importing`, `drop`. They use fixture data and do not touch
-the network.
+Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `navidrome`, `queue`, `empty`,
+`library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`. They use fixture data
+and do not touch the network.
 
 Source layout:
 
@@ -137,7 +154,9 @@ Source layout:
 | `src/main.rs` | Rune app spec, scenes, shortcuts wiring |
 | `src/model.rs` | `Speaker`, `Track`, `Playback`, `Tab`, helpers |
 | `src/library.rs` | Folder walking and tag reading with `lofty` |
-| `src/server.rs` | Embedded HTTP media server with Range/DLNA and live-stream support |
+| `src/http.rs` | Shared HTTPS-capable rustls HTTP agent for Navidrome calls and streams |
+| `src/navidrome.rs` | Subsonic/Navidrome XML API client, track and cover-art helpers |
+| `src/server.rs` | Embedded HTTP media server with Range/DLNA, remote proxy and live-stream support |
 | `src/desktop.rs` | Windows WASAPI loopback capture, live WAV buffer and stream reader |
 | `src/logging.rs` | In-app log ring buffer and persistent log file |
 | `src/sonos.rs` | SSDP discovery, description parsing, SOAP calls, DIDL |

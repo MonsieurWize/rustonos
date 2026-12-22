@@ -1,16 +1,18 @@
 //! Application state and the background work around it: discovery, library scan, media
 //! server, command dispatch and 1 Hz transport polling.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::task;
-use rune::{AppHandle, FileDialogOptions, Latest, TextEdit, Tx, Waker};
+use rune::{AppHandle, FileDialogOptions, Image, ImageCache, Latest, TextEdit, Tx, Waker};
 
 use crate::desktop;
 use crate::library;
 use crate::logging;
 use crate::model::{Playback, Speaker, Tab, Track, hash_str};
+use crate::navidrome;
 use crate::server::MediaServer;
 use crate::sonos;
 
@@ -35,6 +37,23 @@ pub struct State {
     pub visible: Vec<usize>,
     pub visible_keys: Vec<String>,
     pub importing: bool,
+
+    // Navidrome (Subsonic) server library.
+    pub nav_url: TextEdit,
+    pub nav_user: TextEdit,
+    pub nav_password: TextEdit,
+    pub nav_open: bool,
+    pub nav_config: Option<navidrome::Config>,
+    pub nav_loading: bool,
+    pub nav_error: Option<String>,
+    pub nav_scan: Latest<Result<Vec<Track>, String>>,
+    pub nav_random: Latest<Result<Vec<Track>, String>>,
+    pub random_loading: bool,
+    /// Rune's decoded album art, keyed by Navidrome `coverArt` id.
+    pub images: Option<ImageCache>,
+    pub covers: HashMap<String, Image>,
+    cover_pending: HashSet<String>,
+    cover_failed: HashSet<String>,
 
     // Playback.
     pub playback: Playback,
@@ -88,6 +107,20 @@ impl State {
             visible: Vec::new(),
             visible_keys: Vec::new(),
             importing: false,
+            nav_url: TextEdit::new(""),
+            nav_user: TextEdit::new(""),
+            nav_password: TextEdit::new(""),
+            nav_open: false,
+            nav_config: None,
+            nav_loading: false,
+            nav_error: None,
+            nav_scan: Latest::default(),
+            nav_random: Latest::default(),
+            random_loading: false,
+            images: None,
+            covers: HashMap::new(),
+            cover_pending: HashSet::new(),
+            cover_failed: HashSet::new(),
             playback: Playback::default(),
             queue: Vec::new(),
             current: None,
@@ -133,9 +166,71 @@ impl State {
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
+        if self.images.is_none() {
+            self.images = Some(ImageCache::new(waker.clone()));
+        }
         self.scan.set_waker(waker.clone());
         self.library_scan.set_waker(waker.clone());
+        self.nav_scan.set_waker(waker.clone());
+        self.nav_random.set_waker(waker.clone());
         self.status.set_waker(waker);
+    }
+
+    fn request_covers(&mut self, tracks: &[Track]) {
+        let Some(config) = self.nav_config.clone() else {
+            return;
+        };
+        let mut batch = Vec::new();
+        for track in tracks {
+            let Some(id) = &track.cover_id else {
+                continue;
+            };
+            if id.is_empty()
+                || self.covers.contains_key(id)
+                || self.cover_pending.contains(id)
+                || self.cover_failed.contains(id)
+                || batch.iter().any(|queued: &String| queued == id)
+            {
+                continue;
+            }
+            self.cover_pending.insert(id.clone());
+            batch.push(id.clone());
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let pending_ids = batch.clone();
+        let handle = self.handle.clone();
+        let spawned = task::spawn("cover art", move || {
+            for id in batch {
+                let result = navidrome::fetch_cover(&config, &id, 400);
+                let key = id.clone();
+                handle.update(move |s: &mut State, tx: &mut Tx| {
+                    s.cover_pending.remove(&key);
+                    match result {
+                        Ok(bytes) => {
+                            if let Some(cache) = &s.images {
+                                let image = cache.load(bytes);
+                                s.covers.insert(key, image);
+                            } else {
+                                s.cover_failed.insert(key);
+                            }
+                        }
+                        Err(err) => {
+                            logging::push(format!("Cover art: {}", short_error(&err)));
+                            s.cover_failed.insert(key);
+                        }
+                    }
+                    tx.instant();
+                });
+            }
+        });
+        if let Err(err) = spawned {
+            for id in pending_ids {
+                self.cover_pending.remove(&id);
+            }
+            logging::push(format!("Cover art task failed: {err}"));
+        }
     }
 
     pub fn start_scan(&mut self) {
@@ -180,6 +275,10 @@ pub fn setup(s: &mut State, waker: Waker) {
     }
     s.start_scan();
     s.start_library_scan();
+    load_navidrome_prefs(s);
+    if saved_navidrome_config(s).is_some_and(|config| config.is_complete()) {
+        begin_navidrome_scan(s);
+    }
 }
 
 /// Called at the start of every frame. Returns true when state changed.
@@ -241,9 +340,64 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some(server) = &s.server {
             server.register(&tracks);
         }
+        let remote: Vec<Track> = s
+            .library
+            .drain(..)
+            .filter(|track| track.remote_url.is_some())
+            .collect();
         s.library = tracks;
+        s.library.extend(remote);
+        library::sort(&mut s.library);
         s.library_loading = false;
         s.rebuild_visible();
+        changed = true;
+        tx.instant();
+    }
+
+    if let Some(result) = s.nav_scan.take() {
+        s.nav_loading = false;
+        match result {
+            Ok(tracks) => {
+                let count = tracks.len();
+                if let Some(server) = &s.server {
+                    server.register(&tracks);
+                }
+                s.library.retain(|track| track.remote_url.is_none());
+                s.library.extend(tracks);
+                library::sort(&mut s.library);
+                s.nav_error = None;
+                s.nav_open = false;
+                logging::push(format!("Navidrome: {count} track(s) loaded"));
+                s.toast(format!("Navidrome: {count} track(s) loaded."));
+                s.rebuild_visible();
+            }
+            Err(err) => {
+                logging::push(format!("Navidrome sync failed: {}", short_error(&err)));
+                s.toast(format!("Navidrome: {}", short_error(&err)));
+                s.nav_error = Some(err);
+            }
+        }
+        changed = true;
+        tx.instant();
+    }
+
+    if let Some(result) = s.nav_random.take() {
+        s.random_loading = false;
+        match result {
+            Ok(tracks) if !tracks.is_empty() => {
+                logging::push(format!("Navidrome: playing {} random track(s)", tracks.len()));
+                play_queue(s, tracks, 0);
+            }
+            Ok(_) => {
+                s.toast("Navidrome returned no random songs; shuffling the library.");
+                play_random_library(s);
+            }
+            Err(err) => {
+                logging::push(format!("Navidrome random failed: {}", short_error(&err)));
+                s.toast(format!("Navidrome random: {}", short_error(&err)));
+                play_random_library(s);
+            }
+        }
         changed = true;
         tx.instant();
     }
@@ -453,6 +607,16 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
     };
     s.seek_preview = None;
     s.tab = Tab::NowPlaying;
+    let mut art_tracks = vec![track.clone()];
+    art_tracks.extend(
+        queue
+            .iter()
+            .skip(index.saturating_sub(2))
+            .take(6)
+            .cloned(),
+    );
+    art_tracks.extend(queue.iter().take(8).cloned());
+    s.request_covers(&art_tracks);
 
     let to_send = queue.clone();
     run_command(s, "play", move |speaker| {
@@ -489,6 +653,70 @@ pub fn play_from_library(s: &mut State, track_index: usize) {
         "Queued {MAX_QUEUE} tracks around this one; search or open a folder to narrow it."
     ));
     play_queue(s, queue, start);
+}
+
+/// Fetches album art for the library rows currently in view.
+pub fn request_visible_covers(s: &mut State, range: std::ops::Range<usize>) {
+    let tracks: Vec<Track> = range
+        .filter_map(|i| {
+            s.visible
+                .get(i)
+                .and_then(|&library_index| s.library.get(library_index).cloned())
+        })
+        .collect();
+    s.request_covers(&tracks);
+}
+
+/// Fetches album art for the queue rows currently in view.
+pub fn request_queue_covers(s: &mut State, range: std::ops::Range<usize>) {
+    let tracks: Vec<Track> = range
+        .filter_map(|i| s.queue.get(i).cloned())
+        .collect();
+    s.request_covers(&tracks);
+}
+
+/// Shuffles the whole library (or asks Navidrome for random songs across its catalogue) and plays
+/// up to one Sonos queue worth of tracks.
+pub fn play_random(s: &mut State, tx: &mut Tx) {
+    if s.random_loading {
+        return;
+    }
+    if let Some(config) = s.nav_config.clone() {
+        s.random_loading = true;
+        s.nav_random
+            .request(config, |config| navidrome::fetch_random(&config, MAX_QUEUE));
+        tx.request_poll();
+        return;
+    }
+    play_random_library(s);
+}
+
+fn play_random_library(s: &mut State) {
+    let mut tracks = s.library.clone();
+    if tracks.is_empty() {
+        s.toast("The library is empty.");
+        return;
+    }
+    shuffle(&mut tracks);
+    tracks.truncate(MAX_QUEUE);
+    play_queue(s, tracks, 0);
+}
+
+fn shuffle<T>(items: &mut [T]) {
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    if seed == 0 {
+        seed = 0x9e37_79b9_7f4a_7c15;
+    }
+    for i in (1..items.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let j = (seed as usize) % (i + 1);
+        items.swap(i, j);
+    }
 }
 
 /// Plays queue entry `index`.
@@ -713,6 +941,82 @@ pub fn nudge_volume(s: &mut State, delta: f32) {
 }
 
 // ---------------------------------------------------------------------------
+// Navidrome
+// ---------------------------------------------------------------------------
+
+const PREFS_APP: &str = "dev.rustonos.app";
+
+fn navidrome_prefs() -> rune::prefs::Prefs {
+    rune::prefs::Prefs::open(PREFS_APP)
+}
+
+fn saved_navidrome_config(s: &State) -> Option<navidrome::Config> {
+    let config = navidrome::Config::new(&s.nav_url.text, &s.nav_user.text, &s.nav_password.text);
+    config.is_complete().then_some(config)
+}
+
+fn load_navidrome_prefs(s: &mut State) {
+    let prefs = navidrome_prefs();
+    if let Some(value) = prefs.get::<String>("navidrome_url") {
+        s.nav_url.text = value;
+    }
+    if let Some(value) = prefs.get::<String>("navidrome_user") {
+        s.nav_user.text = value;
+    }
+    if let Some(value) = prefs.get::<String>("navidrome_password") {
+        s.nav_password.text = value;
+    }
+}
+
+fn save_navidrome_prefs(s: &State) {
+    let mut prefs = navidrome_prefs();
+    let _ = prefs.set("navidrome_url", &s.nav_url.text);
+    let _ = prefs.set("navidrome_user", &s.nav_user.text);
+    let _ = prefs.set("navidrome_password", &s.nav_password.text);
+}
+
+fn begin_navidrome_scan(s: &mut State) {
+    let Some(config) = saved_navidrome_config(s) else {
+        s.toast("Enter the Navidrome server URL, username and password.");
+        return;
+    };
+    if s.nav_loading {
+        return;
+    }
+    let changed = s.nav_config.as_ref() != Some(&config);
+    s.nav_config = Some(config.clone());
+    if changed {
+        s.covers.clear();
+        s.cover_pending.clear();
+        s.library.retain(|track| track.remote_url.is_none());
+        s.rebuild_visible();
+    }
+    s.cover_failed.clear();
+    s.nav_loading = true;
+    s.nav_error = None;
+    logging::push(format!(
+        "Navidrome: loading library from {} as {}",
+        config.server, config.user
+    ));
+    s.nav_scan
+        .request(config, |config| navidrome::fetch_all(&config));
+}
+
+/// Syncs the whole Navidrome library into the local library.
+pub fn connect_navidrome(s: &mut State, tx: &mut Tx) {
+    if saved_navidrome_config(s).is_none() {
+        s.toast("Enter the Navidrome server URL, username and password.");
+        return;
+    }
+    if s.nav_loading {
+        return;
+    }
+    save_navidrome_prefs(s);
+    begin_navidrome_scan(s);
+    tx.request_poll();
+}
+
+// ---------------------------------------------------------------------------
 // Adding music
 // ---------------------------------------------------------------------------
 
@@ -796,6 +1100,7 @@ pub struct Showing {
     pub elapsed: u32,
     pub from_queue: bool,
     pub live: bool,
+    pub cover_id: Option<String>,
 }
 
 pub fn now_showing(s: &State) -> Option<Showing> {
@@ -808,6 +1113,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             elapsed: 0,
             from_queue: false,
             live: true,
+            cover_id: None,
         });
     }
     if let Some(track) = &s.now_track {
@@ -824,6 +1130,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             elapsed: s.seek_preview.unwrap_or(s.playback.position),
             from_queue: true,
             live: false,
+            cover_id: track.cover_id.clone(),
         });
     }
     if s.playback.has_track() {
@@ -836,6 +1143,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             elapsed: s.seek_preview.unwrap_or(s.playback.position),
             from_queue: false,
             live: false,
+            cover_id: None,
         });
     }
     None
@@ -936,6 +1244,8 @@ impl State {
                 album: album.into(),
                 secs,
                 ext: ext.into(),
+                cover_id: None,
+                remote_url: None,
             })
             .collect();
 
@@ -959,6 +1269,13 @@ impl State {
 
         match kind {
             "library" => self.tab = Tab::Library,
+            "navidrome" => {
+                self.tab = Tab::Library;
+                self.nav_open = true;
+                self.nav_url.text = "http://192.168.1.10:4533".into();
+                self.nav_user.text = "alice".into();
+                self.nav_password.text = "secret".into();
+            }
             "queue" => self.tab = Tab::Queue,
             "desktop" => {
                 self.tab = Tab::NowPlaying;

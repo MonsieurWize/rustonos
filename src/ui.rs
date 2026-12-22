@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use rune::{
     Align, ChromeInsets, Color, Cursor, Cx, El, GridTrack, GrowthSpec, Key, LineCap, ScrollSpec,
-    Shape, TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
+    Shape, SurfaceFit, TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
 };
 
 use crate::app::{self, Showing, State};
@@ -1006,14 +1006,14 @@ fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
                         .w_full()
                         .gap(40.0)
                         .items_center()
-                        .child(artwork(showing, p))
+                        .child(artwork(s, showing, p))
                         .child(info),
                 )
                 .child(source),
         )
 }
 
-fn artwork(showing: &Showing, p: &Palette) -> El {
+fn artwork(s: &State, showing: &Showing, p: &Palette) -> El {
     let seed = hash_str(&format!(
         "{}|{}|{}",
         showing.album, showing.artist, showing.title
@@ -1029,6 +1029,32 @@ fn artwork(showing: &Showing, p: &Palette) -> El {
         .and_then(|c| c.to_uppercase().next())
         .unwrap_or('R');
     let _ = p;
+
+    if let Some(image) = showing
+        .cover_id
+        .as_deref()
+        .and_then(|id| s.covers.get(id))
+    {
+        return el().key("artwork")
+            .size(284.0, 284.0)
+            .radius(24.0)
+            .gradient(top, bottom)
+            .shadow(20.0, 38.0, p.shadow)
+            .child(
+                el().absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .radius(24.0)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill),
+            )
+            .child(
+                el().absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .radius(24.0)
+                    .border(1.0, Color::WHITE.alpha(0.14)),
+            );
+    }
 
     let label = col()
         .size(108.0, 108.0)
@@ -1347,13 +1373,27 @@ fn queue_strip(s: &State, p: &Palette) -> El {
 fn library(s: &State, p: &Palette) -> El {
     let total = s.library.len();
     let shown = s.visible.len();
-    let summary = if s.library_loading {
+    let remote = s
+        .library
+        .iter()
+        .filter(|track| track.remote_url.is_some())
+        .count();
+    let summary = if s.library_loading && total == 0 {
         "Scanning your Music folder…".to_string()
+    } else if s.nav_loading && total == 0 {
+        "Loading Navidrome library…".to_string()
     } else if total == 0 {
         "Nothing here yet".to_string()
     } else if shown == total {
+        let source = if remote == 0 {
+            "Music folder"
+        } else if remote == total {
+            "Navidrome"
+        } else {
+            "Music folder + Navidrome"
+        };
         format!(
-            "{total} {} · Music folder",
+            "{total} {} · {source}",
             if total == 1 { "track" } else { "tracks" }
         )
     } else {
@@ -1365,7 +1405,8 @@ fn library(s: &State, p: &Palette) -> El {
         .label("Search library")
         .placeholder("Search music", p.faint)
         .color(p.text)
-        .w(250.0)
+        .single_line()
+        .w(320.0)
         .h(38.0)
         .px(12.0)
         .py(9.0)
@@ -1377,43 +1418,78 @@ fn library(s: &State, p: &Palette) -> El {
             &mut s.query
         });
 
-    let toolbar = row()
+    let toolbar = col()
         .w_full()
         .px(32.0)
         .pt(24.0)
         .pb(16.0)
         .gap(12.0)
-        .items_center()
         .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text("Library").font(H2).color(p.text))
-                .child(text(summary).font(META).color(p.muted).truncate()),
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("Library").font(H2).color(p.text))
+                        .child(text(summary).font(META).color(p.muted).truncate()),
+                )
+                .child(
+                    secondary_button(
+                        "play-random",
+                        if s.random_loading {
+                            "Loading…"
+                        } else {
+                            "Lire aléatoire"
+                        },
+                        p,
+                    )
+                    .on_press(app::play_random),
+                )
+                .child(
+                    secondary_button(
+                        "nav-toggle",
+                        if s.nav_open { "Close" } else { "Navidrome" },
+                        p,
+                    )
+                    .on_press(|s: &mut State| {
+                        s.nav_open = !s.nav_open;
+                    }),
+                )
+                .child(
+                    primary_button(
+                        "add-music",
+                        if s.importing {
+                            "Adding…"
+                        } else {
+                            "Add music"
+                        },
+                        Some(Icon::Plus),
+                        p,
+                    )
+                    .on_press(app::add_music_dialog),
+                ),
         )
-        .child(search)
-        .child(
-            primary_button(
-                "add-music",
-                if s.importing {
-                    "Adding…"
-                } else {
-                    "Add music"
-                },
-                Some(Icon::Plus),
-                p,
-            )
-            .on_press(app::add_music_dialog),
-        );
+        .child(search);
 
-    let body = if total == 0 && s.library_loading {
+    let body = if total == 0 && (s.library_loading || s.nav_loading) {
         empty_screen(
             p,
             Icon::Search,
-            "Scanning your music",
-            "Looking through your Music folder for MP3, FLAC, M4A, WAV and other audio files.",
+            if s.library_loading {
+                "Scanning your music"
+            } else {
+                "Loading Navidrome"
+            },
+            if s.library_loading {
+                "Looking through your Music folder for MP3, FLAC, M4A, WAV and other audio files."
+            } else {
+                "Fetching songs and album covers from your Navidrome server."
+            },
             vec![],
         )
     } else if total == 0 {
@@ -1421,10 +1497,13 @@ fn library(s: &State, p: &Palette) -> El {
             p,
             Icon::Music,
             "Your library is empty",
-            "Add audio files from anywhere on this PC, or drop them straight onto this window. Sonos will play them through Rustonos.",
+            "Add audio files from anywhere on this PC, drop them straight onto this window, or load your Navidrome library.",
             vec![
                 primary_button("library-add", "Add music", Some(Icon::Plus), p)
                     .on_press(app::add_music_dialog),
+                secondary_button("library-nav", "Connect Navidrome", p).on_press(|s: &mut State| {
+                    s.nav_open = true;
+                }),
             ],
         )
     } else if shown == 0 {
@@ -1475,18 +1554,142 @@ fn library(s: &State, p: &Palette) -> El {
                                     )
                                 },
                                 move |s: &State, i| library_row(s, &palette, i),
-                            ),
+                            )
+                            .on_visible_rows(|s: &mut State, range| {
+                                app::request_visible_covers(s, range);
+                                false
+                            }),
                     ),
             )
     };
 
-    col()
+    let mut page = col()
         .key("library")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(toolbar)
-        .child(body)
+        .child(toolbar);
+    if s.nav_open {
+        page = page.child(navidrome_panel(s, p));
+    }
+    page.child(body)
+}
+
+fn navidrome_panel(s: &State, p: &Palette) -> El {
+    let remote = s
+        .library
+        .iter()
+        .filter(|track| track.remote_url.is_some())
+        .count();
+    let status = if s.nav_loading {
+        "Syncing the Navidrome library…".to_string()
+    } else if let Some(err) = &s.nav_error {
+        format!("Sync failed: {}", app::short_error(err))
+    } else if let Some(config) = &s.nav_config {
+        format!("Connected to {} · {remote} Navidrome tracks", config.server)
+    } else {
+        "Connect a Navidrome (Subsonic) server to load its songs and covers.".to_string()
+    };
+    let status_color = if s.nav_error.is_some() {
+        p.danger
+    } else if s.nav_loading || s.nav_config.is_some() {
+        p.accent
+    } else {
+        p.faint
+    };
+
+    let input_base = |edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str| {
+        text_input(edit, BODY)
+            .key(key)
+            .label(label)
+            .placeholder(placeholder, p.faint)
+            .color(p.text)
+            .single_line()
+            .h(38.0)
+            .px(12.0)
+            .py(9.0)
+            .radius(10.0)
+            .fill(p.bg)
+            .border(1.0, p.border)
+    };
+
+    let url = input_base(&s.nav_url, "nav-url", "Navidrome server URL", "http://192.168.1.10:4533")
+        .on_edit(|s: &mut State| &mut s.nav_url);
+    let user = input_base(&s.nav_user, "nav-user", "Navidrome username", "Username")
+        .on_edit(|s: &mut State| &mut s.nav_user);
+    let password = input_base(
+        &s.nav_password,
+        "nav-password",
+        "Navidrome password",
+        "Password",
+    )
+    .secure()
+    .on_edit(|s: &mut State| &mut s.nav_password);
+
+    col().w_full().px(32.0).pb(16.0).child(
+        col()
+            .w_full()
+            .padding(14.0)
+            .radius(12.0)
+            .fill(p.surface)
+            .border(1.0, p.hairline)
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(status_color))
+                    .child(text("NAVIDROME SERVER").font(OVERLINE).color(p.faint))
+                    .child(el().grow(1.0))
+                    .child(
+                        text(status)
+                            .font(SMALL)
+                            .color(if s.nav_error.is_some() {
+                                p.danger
+                            } else {
+                                p.muted
+                            })
+                            .truncate(),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(url.grow(1.0).shrink().min_w(0.0))
+                    .child(
+                        primary_button(
+                            "nav-connect",
+                            if s.nav_loading {
+                                "Syncing…"
+                            } else if s.nav_config.is_some() {
+                                "Sync"
+                            } else {
+                                "Connect"
+                            },
+                            None,
+                            p,
+                        )
+                        .on_press(app::connect_navidrome),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(user.grow(1.0).shrink().min_w(0.0))
+                    .child(password.grow(1.0).shrink().min_w(0.0)),
+            )
+            .child(
+                text("All songs and album covers are fetched from Navidrome. Settings are saved locally in prefs.json.")
+                    .font(TINY)
+                    .color(p.faint)
+                    .wrap(),
+            ),
+    )
 }
 
 fn list_head(labels: &[&str; 6], p: &Palette) -> El {
@@ -1549,7 +1752,7 @@ fn library_row(s: &State, p: &Palette, visible_index: usize) -> El {
                 .font(MONO)
                 .color(p.faint)
         }))
-        .child(tiny_art(track, &palette))
+        .child(tiny_art(s, track, &palette))
         .child(
             col()
                 .grow(1.0)
@@ -1604,7 +1807,17 @@ fn library_row(s: &State, p: &Palette, visible_index: usize) -> El {
         )
 }
 
-fn tiny_art(track: &Track, p: &Palette) -> El {
+fn tiny_art(s: &State, track: &Track, p: &Palette) -> El {
+    if let Some(image) = track
+        .cover_id
+        .as_deref()
+        .and_then(|id| s.covers.get(id))
+    {
+        return el().size(36.0, 36.0)
+            .radius(9.0)
+            .fill(p.surface_2)
+            .pixels_fit(image.pixels(), SurfaceFit::Fill);
+    }
     let seed = hash_str(&format!("{}|{}|{}", track.album, track.artist, track.title));
     let hue = 18.0 + (seed % 360) as f32;
     let letter = track
@@ -1705,7 +1918,11 @@ fn queue(s: &State, p: &Palette) -> El {
                                     .into()
                                 },
                                 move |s: &State, i| queue_row(s, &palette, i),
-                            ),
+                            )
+                            .on_visible_rows(|s: &mut State, range| {
+                                app::request_queue_covers(s, range);
+                                false
+                            }),
                     ),
             )
     };
@@ -1752,7 +1969,7 @@ fn queue_row(s: &State, p: &Palette, index: usize) -> El {
         } else {
             text(format!("{}", index + 1)).font(MONO).color(p.faint)
         }))
-        .child(tiny_art(track, &palette))
+        .child(tiny_art(s, track, &palette))
         .child(
             col()
                 .grow(1.0)

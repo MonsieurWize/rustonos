@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -20,11 +21,19 @@ use crate::logging;
 use crate::model::{Speaker, Track};
 
 #[derive(Clone)]
+enum MediaEntry {
+    Local { path: PathBuf, ext: String },
+    /// A remote track (Navidrome) is proxied through this PC so the speaker can reach it and
+    /// never needs the server credentials.
+    Remote { url: String, ext: String },
+}
+
+#[derive(Clone)]
 pub struct MediaServer {
     port: u16,
     stream_port: u16,
     ip: String,
-    files: Arc<Mutex<HashMap<u64, (std::path::PathBuf, String)>>>,
+    files: Arc<Mutex<HashMap<u64, MediaEntry>>>,
     stream: Arc<AudioStream>,
 }
 
@@ -37,8 +46,7 @@ impl MediaServer {
             .to_ip()
             .map(|a| a.port())
             .ok_or_else(|| "Media server has no TCP address".to_string())?;
-        let files: Arc<Mutex<HashMap<u64, (std::path::PathBuf, String)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let files: Arc<Mutex<HashMap<u64, MediaEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let stream = Arc::new(AudioStream::new());
 
         // Live audio uses a plain TCP listener instead of tiny_http: Sonos rejects
@@ -91,7 +99,17 @@ impl MediaServer {
     pub fn register(&self, tracks: &[Track]) {
         if let Ok(mut files) = self.files.lock() {
             for t in tracks {
-                files.insert(t.id, (t.path.clone(), t.ext.clone()));
+                let entry = match &t.remote_url {
+                    Some(url) => MediaEntry::Remote {
+                        url: url.clone(),
+                        ext: t.ext.clone(),
+                    },
+                    None => MediaEntry::Local {
+                        path: t.path.clone(),
+                        ext: t.ext.clone(),
+                    },
+                };
+                files.insert(t.id, entry);
             }
         }
     }
@@ -119,10 +137,7 @@ impl MediaServer {
     }
 }
 
-fn handle(
-    request: tiny_http::Request,
-    files: &Mutex<HashMap<u64, (std::path::PathBuf, String)>>,
-) {
+fn handle(request: tiny_http::Request, files: &Mutex<HashMap<u64, MediaEntry>>) {
     let head = request.method() == &Method::Head;
     if request.method() != &Method::Get && !head {
         let _ = request.respond(Response::empty(StatusCode(405)));
@@ -139,11 +154,33 @@ fn handle(
         return;
     };
     let entry = files.lock().ok().and_then(|f| f.get(&id).cloned());
-    let Some((file_path, ext)) = entry else {
+    let Some(entry) = entry else {
         let _ = request.respond(Response::empty(StatusCode(404)));
         return;
     };
-    let Ok(meta) = std::fs::metadata(&file_path) else {
+    let range = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|h| h.value.as_str().trim().to_string());
+    match entry {
+        MediaEntry::Local { path: file_path, ext } => {
+            serve_local(request, &file_path, &ext, head, range)
+        }
+        MediaEntry::Remote { url, ext } => {
+            serve_remote(request, &url, &ext, head, range)
+        }
+    }
+}
+
+fn serve_local(
+    request: tiny_http::Request,
+    file_path: &PathBuf,
+    ext: &str,
+    head: bool,
+    range: Option<String>,
+) {
+    let Ok(meta) = std::fs::metadata(file_path) else {
         let _ = request.respond(Response::empty(StatusCode(404)));
         return;
     };
@@ -153,13 +190,7 @@ fn handle(
         return;
     }
 
-    let mime = content_type(&ext).to_string();
-    let range = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Range"))
-        .map(|h| h.value.as_str().trim().to_string());
-
+    let mime = content_type(ext).to_string();
     let (status, start, len) = match range.as_deref().and_then(|r| parse_range(r, total)) {
         Some((start, len)) => (206u16, start, len),
         None if range.is_some() => {
@@ -207,7 +238,7 @@ fn handle(
         return;
     }
 
-    let Ok(mut file) = File::open(&file_path) else {
+    let Ok(mut file) = File::open(file_path) else {
         let _ = request.respond(Response::empty(StatusCode(404)));
         return;
     };
@@ -224,6 +255,90 @@ fn handle(
         None,
     );
     let _ = request.respond(response);
+}
+
+fn remote_agent() -> ureq_tls::Agent {
+    static AGENT: OnceLock<ureq_tls::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| crate::http::agent(None, Some(Duration::from_secs(30))))
+        .clone()
+}
+
+/// Streams a Navidrome track through this PC, forwarding Range requests so Sonos can seek.
+fn serve_remote(
+    request: tiny_http::Request,
+    url: &str,
+    ext: &str,
+    head: bool,
+    range: Option<String>,
+) {
+    let agent = remote_agent();
+    let mut call = agent.get(url);
+    if let Some(range) = range.as_deref() {
+        call = call.header("Range", range);
+    }
+    let response = match call.call() {
+        Ok(response) => response,
+        Err(_) => {
+            logging::push("Remote media stream could not connect");
+            let _ = request.respond(Response::empty(StatusCode(502)));
+            return;
+        }
+    };
+    let status = response.status().as_u16();
+    if status != 200 && status != 206 {
+        logging::push(format!("Remote media returned HTTP {status}"));
+        let _ = request.respond(Response::empty(StatusCode(status)));
+        return;
+    }
+    let header_text = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_string())
+    };
+    let Some(len) = header_text("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+    else {
+        let _ = request.respond(Response::empty(StatusCode(502)));
+        return;
+    };
+    let content_range = header_text("content-range");
+
+    let mut headers = Vec::new();
+    let mut push = |name: &[u8], value: String| {
+        if let Ok(h) = Header::from_bytes(name, value) {
+            headers.push(h);
+        }
+    };
+    push(b"Content-Type", content_type(ext).to_string());
+    push(b"Accept-Ranges", "bytes".into());
+    if let Some(content_range) = content_range {
+        push(b"Content-Range", content_range);
+    }
+    push(b"transferMode.dlna.org", "Streaming".into());
+    push(
+        b"contentFeatures.dlna.org",
+        "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000".into(),
+    );
+    push(b"Cache-Control", "no-store".into());
+
+    if head {
+        let out = Response::new(
+            StatusCode(status),
+            headers,
+            std::io::empty(),
+            Some(len),
+            None,
+        );
+        let _ = request.respond(out);
+        return;
+    }
+
+    let reader = response.into_body().into_reader();
+    let out = Response::new(StatusCode(status), headers, reader, Some(len), None);
+    let _ = request.respond(out);
 }
 
 /// Minimal HTTP/1.0 server for the endless WAV stream. Sonos closes the connection to stop.
@@ -500,6 +615,8 @@ mod http_tests {
             album: "Test".into(),
             secs: 1,
             ext: "mp3".into(),
+            cover_id: None,
+            remote_url: None,
         };
         server.register(std::slice::from_ref(&track));
 
@@ -536,6 +653,67 @@ mod http_tests {
         );
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proxies_remote_track_and_forwards_range() {
+        let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let origin_port = origin
+            .server_addr()
+            .to_ip()
+            .map(|addr| addr.port())
+            .unwrap();
+        let bytes: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let origin_bytes = bytes.clone();
+        let origin_thread = std::thread::spawn(move || {
+            for request in origin.incoming_requests().take(1) {
+                let ranged = request.headers().iter().any(|header| {
+                    header.field.equiv("Range") && header.value.as_str().contains("10-19")
+                });
+                let response = if ranged {
+                    let response = tiny_http::Response::from_data(origin_bytes[10..20].to_vec())
+                        .with_status_code(206);
+                    response
+                } else {
+                    tiny_http::Response::from_data(origin_bytes.clone())
+                };
+                let mut response = response;
+                if ranged {
+                    response.add_header(
+                        Header::from_bytes(&b"Content-Range"[..], "bytes 10-19/1000").unwrap(),
+                    );
+                }
+                request.respond(response).unwrap();
+            }
+        });
+
+        let server = MediaServer::start().unwrap();
+        let track = Track {
+            id: 5252,
+            path: "navidrome:5252".into(),
+            title: "Remote".into(),
+            artist: "Test".into(),
+            album: "Test".into(),
+            secs: 1,
+            ext: "mp3".into(),
+            cover_id: None,
+            remote_url: Some(format!(
+                "http://127.0.0.1:{origin_port}/stream?id=5252"
+            )),
+        };
+        server.register(std::slice::from_ref(&track));
+
+        let part = request(
+            server.port,
+            "GET /media/5252.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-19\r\nConnection: close\r\n\r\n",
+        );
+        origin_thread.join().unwrap();
+        assert!(part.starts_with("HTTP/1.1 206"), "{part}");
+        let lower = part.to_ascii_lowercase();
+        assert!(lower.contains("content-range: bytes 10-19/1000"), "{part}");
+        assert!(lower.contains("content-length: 10\r\n"), "{part}");
+        let body = &part.as_bytes()[part.as_bytes().len() - 10..];
+        assert_eq!(body, &bytes[10..20]);
     }
 
     #[test]

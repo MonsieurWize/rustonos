@@ -26,6 +26,10 @@ pub struct Track {
     pub secs: u32,
     /// Lowercase extension without the dot (`mp3`, `flac`, …).
     pub ext: String,
+    /// Navidrome cover art id, when this track comes from a Navidrome server.
+    pub cover_id: Option<String>,
+    /// Navidrome stream URL proxied by the local media server; `None` for local files.
+    pub remote_url: Option<String>,
 }
 
 impl Track {
