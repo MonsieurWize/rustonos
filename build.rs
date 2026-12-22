@@ -1,12 +1,15 @@
 fn main() {
-    let icon = std::env::current_dir()
-        .expect("current dir")
-        .join("assets")
-        .join("rustonos.ico");
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
+    );
+    let icon = manifest_dir.join("assets").join("rustonos.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
 
-    #[cfg(windows)]
-    {
+    // Build scripts are compiled for the host, so `#[cfg(windows)]` would skip
+    // resource embedding when cross-compiling to Windows.
+    if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows")) {
         let escaped = icon.to_string_lossy().replace('\\', "\\\\");
         let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
         let rc = out_dir.join("rustonos.rc");

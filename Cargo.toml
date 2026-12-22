@@ -24,7 +24,7 @@ socket2 = "0.6"
 [target.'cfg(windows)'.dependencies]
 wasapi = "=0.28.0"
 
-[target.'cfg(windows)'.build-dependencies]
+[build-dependencies]
 embed-resource = "=3.0.12"
 
 [profile.dev]

@@ -50,10 +50,13 @@ fn main() {
         ..AppSpec::new("Rustonos", (1180.0, 760.0), || unreachable!(), ui::view)
     };
     rune::set_app_id("dev.rustonos.app");
-    // The Windows executable embeds the .ico as resource 1 (see build.rs) for Explorer,
-    // and every platform hands Rune the PNG for the window/taskbar/Alt+Tab icon.
+    // Rune keeps one icon choice per platform. On Windows, use the executable's
+    // resource: the native Win32 backend can silently discard RGBA icons when
+    // creating their HICONs, leaving the default taskbar icon. Other platforms
+    // use the PNG directly.
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
+    #[cfg(not(windows))]
     let _ = rune::set_app_icon(ui::APP_ICON_PNG);
     let app = App::new(spec).titlebar(Titlebar::new(ui::TITLEBAR_H));
     let handle = app.handle();
