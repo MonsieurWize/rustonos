@@ -667,12 +667,16 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
         return;
     };
     let track = queue[index].clone();
-    logging::push(format!(
-        "Play queue on {}: {} ({} track(s))",
-        s.active_speaker().map(|sp| sp.room.as_str()).unwrap_or("?"),
-        track.title,
-        queue.len()
-    ));
+    let speaker_room = s.active_speaker().map(|sp| sp.room.as_str()).unwrap_or("?");
+    if queue.len() == 1 {
+        logging::push(format!("Play on {speaker_room}: {}", track.title));
+    } else {
+        logging::push(format!(
+            "Play queue on {speaker_room}: {} ({} track(s))",
+            track.title,
+            queue.len()
+        ));
+    }
 
     // Optimistic UI; the next status poll confirms it.
     s.queue = queue.clone();
@@ -710,32 +714,13 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
 /// Most tracks sent to Sonos in one go: every queue entry is one SOAP round trip.
 const MAX_QUEUE: usize = 150;
 
-/// Plays a library track; the queue becomes the tracks currently visible in the library,
-/// capped to a window around the chosen track so large libraries start playing quickly.
+/// Plays only the selected library track, without replacing the Sonos queue with the visible
+/// library or a window of tracks around it.
 pub fn play_from_library(s: &mut State, track_index: usize) {
-    let all: Vec<Track> = s
-        .visible
-        .iter()
-        .filter_map(|&i| s.library.get(i).cloned())
-        .collect();
-    let Some(position) = all
-        .iter()
-        .position(|t| Some(t) == s.library.get(track_index))
-    else {
+    let Some(track) = s.library.get(track_index).cloned() else {
         return;
     };
-    if all.len() <= MAX_QUEUE {
-        play_queue(s, all, position);
-        return;
-    }
-    let lead = MAX_QUEUE / 3;
-    let first = position.saturating_sub(lead).min(all.len() - MAX_QUEUE);
-    let queue: Vec<Track> = all[first..first + MAX_QUEUE].to_vec();
-    let start = position - first;
-    s.toast(format!(
-        "Queued {MAX_QUEUE} tracks around this one; search or open a folder to narrow it."
-    ));
-    play_queue(s, queue, start);
+    play_queue(s, vec![track], 0);
 }
 
 /// Fetches album art for the library rows currently in view.

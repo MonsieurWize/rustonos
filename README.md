@@ -67,16 +67,16 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
 2. Open **Library**. Rustonos scans your Music folder at launch. Press **Add music** to pick audio
    files, or drag files and folders onto the window from Explorer. MP3, FLAC, M4A/AAC, WAV, AIFF,
    OGG/Opus and WMA are included.
-3. **Click a track** to play it. The tracks visible in the library (respecting the search field)
-   become the Sonos queue, starting at that track. Libraries larger than 150 tracks are queued as a
-   150-track window around the chosen track so playback starts quickly. **Lire aléatoire** plays a
-   random selection from the whole library (or from the connected Navidrome catalogue).
+3. **Click a track** to play only that track directly on Sonos, without building a queue from the
+   visible library. **Lire aléatoire** plays a random selection from the whole library (or from the
+   connected Navidrome catalogue).
 4. **Navidrome**: open the Library, press **Navidrome**, fill in the server URL (for example
    `http://192.168.1.10:4533`), username and password, then **Connect**. Rustonos reads all songs
    and album art and adds them to the library next to local tracks; **Sync** refreshes them, and
    **Lire aléatoire** asks Navidrome for random songs even if you did not sync the whole library.
 5. **Now playing** shows album art (or artwork derived from the track), the seek bar, transport
-   buttons and volume. **Queue** shows every queued track; clicking one jumps to it. **Clear queue**
+   buttons and volume. **Queue** shows the current playback queue: one item for a directly played
+   library track, or the random selection. Clicking a queued track jumps to it. **Clear queue**
    stops the speaker and empties the queue.
 6. **To play the PC's own sound on Sonos** (Windows), tick the checkbox at the bottom of the
    sidebar. Everything playing on the PC's default output device now streams to the selected
@@ -103,8 +103,10 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
   network card selected in Settings (or the best physical private-LAN card in automatic mode),
   then each player's device description XML is read for its room name, model and AVTransport /
   RenderingControl control URLs.
-- **Playback**: `RemoveAllTracksFromQueue` → `AddURIToQueue` for each track with DIDL-Lite
-  metadata → `SetAVTransportURI` to `x-rincon-queue:<UDN>#0` → `Seek TRACK_NR` → `Play`.
+- **Playback**: a library selection plays one track directly with `SetAVTransportURI` (DIDL-Lite
+  metadata) → `Play`, without adding it to the Sonos queue. Random play and explicit queue actions
+  use `RemoveAllTracksFromQueue` → `AddURIToQueue` for each track with DIDL-Lite metadata →
+  `SetAVTransportURI` to `x-rincon-queue:<RINCON_ID>#0` → `Seek TRACK_NR` → `Play`.
 - **Media server**: an embedded `tiny_http` server bound on a random port serves
   `/media/<id>.<ext>` with byte-range support, `206 Partial Content` and DLNA headers so Sonos can
   stream and seek. URLs use the selected network card's IPv4 address. Navidrome tracks are proxied

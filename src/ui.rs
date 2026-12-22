@@ -2262,7 +2262,7 @@ fn queue(s: &State, p: &Palette) -> El {
             p,
             Icon::Queue,
             "The queue is empty",
-            "Play any track from the library: the tracks you see become the queue on your Sonos, and next and previous follow it.",
+            "Play any track from the library to play it directly on your Sonos. Use Lire aléatoire for a multi-track queue.",
             vec![
                 primary_button("queue-library", "Open library", Some(Icon::Music), p)
                     .on_press(|s: &mut State| s.tab = Tab::Library),

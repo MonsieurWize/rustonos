@@ -341,7 +341,31 @@ fn queue_uri(speaker_id: &str) -> String {
     format!("x-rincon-queue:{id}#0")
 }
 
+/// Plays one HTTP media item directly, without involving the Sonos queue.
+fn play_track(speaker: &Speaker, track: &Track, url: &str) -> Result<(), String> {
+    let metadata = didl(track, url);
+    let agent = slow_agent();
+    av_with(
+        &agent,
+        speaker,
+        "SetAVTransportURI",
+        &format!(
+            "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
+            escape_xml(url),
+            escape_xml(&metadata)
+        ),
+    )?;
+    av_with(
+        &agent,
+        speaker,
+        "Play",
+        "<InstanceID>0</InstanceID><Speed>1</Speed>",
+    )?;
+    Ok(())
+}
+
 /// Replaces the speaker queue with `tracks`, starts at `start` (zero-based) and plays.
+/// A single track is played directly; larger queues use `AddURIToQueue` and the Sonos queue URI.
 /// `urls[i]` must be the media-server URL for `tracks[i]`.
 pub fn play_queue(
     speaker: &Speaker,
@@ -353,6 +377,10 @@ pub fn play_queue(
         return Err("Empty queue".into());
     }
     let start = start.min(tracks.len() - 1);
+
+    if tracks.len() == 1 {
+        return play_track(speaker, &tracks[0], &urls[0]);
+    }
 
     av(
         speaker,
@@ -637,6 +665,71 @@ mod tests {
             queue_uri("RINCON_000E58A9B7A401400"),
             "x-rincon-queue:RINCON_000E58A9B7A401400#0"
         );
+    }
+
+    #[test]
+    fn one_track_plays_directly_without_queue_commands() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server
+            .server_addr()
+            .to_ip()
+            .map(|addr| addr.port())
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for mut request in server.incoming_requests().take(2) {
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                bodies.push(body);
+                request
+                    .respond(tiny_http::Response::from_string(""))
+                    .unwrap();
+            }
+            bodies
+        });
+        let speaker = Speaker {
+            id: "uuid:RINCON_TEST".into(),
+            room: "Test".into(),
+            model: "Sonos".into(),
+            av_control: format!("http://127.0.0.1:{port}/av"),
+            rc_control: format!("http://127.0.0.1:{port}/rc"),
+        };
+        let track = Track {
+            id: 7,
+            path: "x.mp3".into(),
+            title: "One".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            secs: 10,
+            ext: "mp3".into(),
+            cover_id: None,
+            remote_url: None,
+        };
+        let url = "http://192.168.1.2:5555/media/7.mp3".to_string();
+        play_queue(
+            &speaker,
+            std::slice::from_ref(&track),
+            std::slice::from_ref(&url),
+            0,
+        )
+        .unwrap();
+
+        let bodies = worker.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("SetAVTransportURI"), "{}", bodies[0]);
+        assert!(
+            bodies[0].contains(
+                "<CurrentURI>http://192.168.1.2:5555/media/7.mp3</CurrentURI>"
+            ),
+            "{}",
+            bodies[0]
+        );
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| body.contains("AddURIToQueue"))
+        );
+        assert!(bodies[1].contains("Play"), "{}", bodies[1]);
     }
 
     #[test]
