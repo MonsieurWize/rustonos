@@ -1554,7 +1554,7 @@ fn library(s: &State, p: &Palette) -> El {
                             .w_full()
                             .px(16.0)
                             .pt(8.0)
-                            .pb(20.0)
+                            .pb(32.0)
                             .gap(2.0)
                             .growth(GrowthSpec::default())
                             .virtual_rows(
@@ -1583,7 +1583,8 @@ fn library(s: &State, p: &Palette) -> El {
     let mut page = col()
         .key("library")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .shrink()
         .min_h(0.0)
         .child(toolbar);
     if s.nav_open {
@@ -1947,7 +1948,8 @@ fn queue(s: &State, p: &Palette) -> El {
     col()
         .key("queue")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .shrink()
         .min_h(0.0)
         .child(header)
         .child(body)
@@ -2163,7 +2165,8 @@ fn logs(s: &State, p: &Palette) -> El {
     col()
         .key("logs")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .shrink()
         .min_h(0.0)
         .child(header)
         .child(body)
