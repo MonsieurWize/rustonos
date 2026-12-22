@@ -590,7 +590,6 @@ mod tests {
 #[cfg(test)]
 mod http_tests {
     use super::*;
-    use std::io::Write as _;
     use std::net::TcpStream;
 
     fn request(port: u16, raw: &str) -> String {
