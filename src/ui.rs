@@ -129,6 +129,8 @@ enum Icon {
     Speaker,
     Drop,
     Check,
+    Settings,
+    Close,
 }
 
 fn icon(kind: Icon, size: f32, color: Color) -> El {
@@ -280,6 +282,36 @@ fn icon_shape(kind: Icon, w: f32, h: f32, c: Color) -> Shape {
                 LineCap::Round,
                 c,
             ),
+        Icon::Settings => {
+            let m = w.min(h);
+            let mut s = s.stroke(circle_outline(0.5 * w, 0.5 * h, 0.22 * m, 24), 0.085 * m, c);
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                s = s.line(
+                    [0.5 * w + 0.31 * m * a.cos(), 0.5 * h + 0.31 * m * a.sin()],
+                    [0.5 * w + 0.43 * m * a.cos(), 0.5 * h + 0.43 * m * a.sin()],
+                    0.095 * m,
+                    LineCap::Round,
+                    c,
+                );
+            }
+            s
+        }
+        Icon::Close => s
+            .line(
+                [0.24 * w, 0.24 * h],
+                [0.76 * w, 0.76 * h],
+                0.11 * w.min(h),
+                LineCap::Round,
+                c,
+            )
+            .line(
+                [0.76 * w, 0.24 * h],
+                [0.24 * w, 0.76 * h],
+                0.11 * w.min(h),
+                LineCap::Round,
+                c,
+            ),
     }
 }
 
@@ -359,11 +391,12 @@ fn system_dark(cx: &Cx<State>) -> bool {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = palette(system_dark(cx));
+    let dark = system_dark(cx);
+    let p = palette(dark);
     cx.caption_color(p.text);
     cx.titlebar_height(TITLEBAR_H);
     let insets = cx.chrome_insets();
-    let root = row()
+    let mut root = row()
         .w_full()
         .h_full()
         .fill(p.bg)
@@ -377,10 +410,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.drop_hover = over;
         });
     if s.drop_hover {
-        root.child(drop_overlay(&p))
-    } else {
-        root
+        root = root.child(drop_overlay(&p));
     }
+    if s.settings_open {
+        root = root.child(settings_dialog(s, &p, dark));
+    }
+    root
 }
 
 // ---------------------------------------------------------------------------
@@ -555,8 +590,30 @@ fn sidebar(s: &State, p: &Palette, insets: ChromeInsets) -> El {
                 .padding(14.0)
                 .gap(8.0)
                 .child(card)
-                .child(desktop_toggle(s, p)),
+                .child(desktop_toggle(s, p))
+                .child(settings_button(p)),
         )
+}
+
+fn settings_button(p: &Palette) -> El {
+    row()
+        .key("settings")
+        .role("button")
+        .label("Settings")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .gap(9.0)
+        .items_center()
+        .radius(10.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.press)
+        .on_press(|s: &mut State, tx: &mut Tx| app::open_settings(s, tx))
+        .child(icon(Icon::Settings, 16.0, p.muted))
+        .child(text("Settings").font(BUTTON).color(p.muted))
 }
 
 fn desktop_toggle(s: &State, p: &Palette) -> El {
@@ -608,6 +665,317 @@ fn desktop_toggle(s: &State, p: &Palette) -> El {
                 )
                 .child(text(caption).font(TINY).color(p.faint).wrap()),
         )
+}
+
+fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Settings").font(H2).color(p.text))
+                .child(
+                    text("Choose how Rustonos connects to your Sonos speakers.")
+                        .font(META)
+                        .color(p.muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .key("settings-close")
+                .role("button")
+                .label("Close settings")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(32.0, 32.0)
+                .center()
+                .radius(16.0)
+                .hover_fill(p.hover)
+                .press_fill(p.press)
+                .on_press(|s: &mut State, tx: &mut Tx| app::close_settings(s, tx))
+                .child(icon(Icon::Close, 13.0, p.muted)),
+        );
+
+    let using = match &s.network.interface {
+        Some(iface) => format!(
+            "{} · {}{}",
+            iface.name,
+            iface.ip,
+            if s.network.automatic { " · automatic" } else { "" }
+        ),
+        None => format!("{} · no card detected", s.network.ip),
+    };
+
+    let current = row()
+        .w_full()
+        .gap(9.0)
+        .padding(11.0)
+        .radius(11.0)
+        .items_center()
+        .fill(p.bg)
+        .border(1.0, p.hairline)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text("CURRENT CARD").font(OVERLINE).color(p.faint))
+                .child(text(using).font(MONO).color(p.text).truncate()),
+        );
+
+    let selected_name = s
+        .network_interface
+        .as_deref()
+        .filter(|name| s.interfaces.iter().any(|iface| iface.name == *name));
+    let explicit_missing = s.network_interface.is_some() && selected_name.is_none();
+    let auto_detail = match &s.network.interface {
+        Some(iface) if explicit_missing => format!(
+            "Saved card unavailable; using {} · {}",
+            iface.name, iface.ip
+        ),
+        Some(iface) => format!("Best available: {} · {}", iface.name, iface.ip),
+        None => format!("No network card detected (using {})", s.network.ip),
+    };
+
+    let mut choices = col()
+        .key("network-choices")
+        .role("radiogroup")
+        .label("Network card")
+        .w_full()
+        .gap(6.0)
+        .child(
+            network_choice(
+                "net-auto",
+                "Automatic",
+                &auto_detail,
+                selected_name.is_none(),
+                None,
+                p,
+            )
+            .on_press(|s: &mut State, tx: &mut Tx| app::select_network_interface(s, tx, None)),
+        );
+
+    for (i, iface) in s.interfaces.iter().enumerate() {
+        let name = iface.name.clone();
+        let detail = iface.ip.to_string();
+        let key = format!("net-{i}");
+        let selected = selected_name == Some(name.as_str());
+        let badge = iface.is_virtual().then_some("VIRTUAL");
+        choices = choices.child(
+            network_choice(&key, &name, &detail, selected, badge, p).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    app::select_network_interface(s, tx, Some(name.clone()))
+                },
+            ),
+        );
+    }
+    if s.interfaces.is_empty() {
+        choices = choices.child(
+            text("No IPv4 network cards detected on this PC.")
+                .font(SMALL)
+                .color(p.faint)
+                .wrap(),
+        );
+    }
+
+    let network = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text("NETWORK CARD")
+                        .font(OVERLINE)
+                        .color(p.faint)
+                        .grow(1.0),
+                )
+                .child(
+                    ghost_button("network-refresh", "Refresh", p)
+                        .h(26.0)
+                        .px(8.0)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            if !s.demo {
+                                s.refresh_network();
+                            }
+                            tx.instant();
+                        }),
+                ),
+        )
+        .child(
+            text("Sonos discovery and audio streaming use this card. Pick the Ethernet or Wi-Fi card on the same network as your Sonos speaker.")
+                .font(SMALL)
+                .color(p.muted)
+                .wrap(),
+        )
+        .child(current)
+        .child(
+            col()
+                .w_full()
+                .max_h(246.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(choices),
+        );
+
+    let scan_text = if s.scanning {
+        "Searching for Sonos speakers on this card…".to_string()
+    } else if s.speakers.is_empty() {
+        "No Sonos speakers found on this card yet.".to_string()
+    } else {
+        format!(
+            "{} Sonos {} visible on this card.",
+            s.speakers.len(),
+            if s.speakers.len() == 1 {
+                "speaker"
+            } else {
+                "speakers"
+            }
+        )
+    };
+    let status = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if s.scanning || !s.speakers.is_empty() {
+                    p.accent
+                } else {
+                    p.faint
+                }),
+        )
+        .child(text(scan_text).font(SMALL).color(p.muted).truncate());
+
+    let footer = row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            text("The choice is saved automatically.")
+                .font(TINY)
+                .color(p.faint)
+                .grow(1.0),
+        )
+        .child(
+            primary_button("settings-done", "Done", None, p)
+                .on_press(|s: &mut State, tx: &mut Tx| app::close_settings(s, tx)),
+        );
+
+    let panel = col()
+        .key("settings-dialog")
+        .role("dialog")
+        .label("Settings")
+        .description("Choose the network card Rustonos uses to find and stream to Sonos speakers.")
+        .modal_tx(true, app::close_settings)
+        .w(540.0)
+        .max_h(560.0)
+        .padding(22.0)
+        .gap(16.0)
+        .radius(18.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .shadow(18.0, 48.0, p.shadow)
+        .child(header)
+        .child(network)
+        .child(status)
+        .child(footer);
+
+    el().key("settings-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .backdrop_blur(14.0)
+        .fill(p.bg.alpha(if dark { 0.58 } else { 0.42 }))
+        .child(panel)
+}
+
+fn network_choice(
+    key: &str,
+    title: &str,
+    detail: &str,
+    selected: bool,
+    badge: Option<&str>,
+    p: &Palette,
+) -> El {
+    let radio = el()
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .center()
+        .fill(p.bg)
+        .border(1.5, if selected { p.accent } else { p.border })
+        .child(if selected {
+            el().size(8.0, 8.0).radius(4.0).fill(p.accent)
+        } else {
+            el()
+        });
+    let mut row_el = row()
+        .key(key)
+        .role("radio")
+        .label(format!("{title} {detail}"))
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_h(52.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .items_center()
+        .radius(11.0)
+        .fill(if selected {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                p.accent.alpha(0.45)
+            } else {
+                p.hairline
+            },
+        )
+        .hover_fill(if selected { p.accent_soft } else { p.hover })
+        .press_fill(p.press)
+        .child(radio)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title.to_string()).font(H3).color(p.text).truncate())
+                .child(
+                    text(detail.to_string())
+                        .font(SMALL)
+                        .color(p.muted)
+                        .truncate(),
+                ),
+        );
+    if let Some(badge) = badge {
+        row_el = row_el.child(
+            text(badge)
+                .font(OVERLINE)
+                .color(p.faint)
+                .w(52.0)
+                .align(Align::End),
+        );
+    }
+    row_el
 }
 
 fn logo(s: &State, p: &Palette) -> El {

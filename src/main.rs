@@ -13,6 +13,7 @@ mod library;
 mod logging;
 mod model;
 mod navidrome;
+mod network;
 mod server;
 mod sonos;
 mod ui;
@@ -36,6 +37,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("toast", |s| s.load_demo("toast")),
     ("importing", |s| s.load_demo("importing")),
     ("drop", |s| s.load_demo("drop")),
+    ("settings", |s| s.load_demo("settings")),
 ];
 
 fn main() {

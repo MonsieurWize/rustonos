@@ -2,6 +2,7 @@
 //! server, command dispatch and 1 Hz transport polling.
 
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,7 @@ use crate::library;
 use crate::logging;
 use crate::model::{Playback, Speaker, Tab, Track, hash_str};
 use crate::navidrome;
+use crate::network;
 use crate::server::MediaServer;
 use crate::sonos;
 
@@ -22,6 +24,11 @@ pub struct State {
     // Local media server that Sonos pulls audio from.
     pub server: Option<MediaServer>,
     pub server_error: Option<String>,
+
+    // Network card used for SSDP discovery and media-server URLs.
+    pub interfaces: Vec<network::Interface>,
+    pub network_interface: Option<String>,
+    pub network: network::Current,
 
     // Speakers.
     pub speakers: Vec<Speaker>,
@@ -78,6 +85,7 @@ pub struct State {
 
     // View.
     pub tab: Tab,
+    pub settings_open: bool,
     pub logs: Vec<String>,
     log_version: u64,
     pub frame: f64,
@@ -93,10 +101,18 @@ impl State {
             Ok(server) => (Some(server), None),
             Err(err) => (None, Some(err)),
         };
+        let interfaces = network::interfaces();
+        let network = network::choose(&interfaces, None);
+        if let Some(server) = &server {
+            server.set_ip(network.ip);
+        }
         let mut state = State {
             handle,
             server,
             server_error,
+            interfaces,
+            network_interface: None,
+            network,
             speakers: Vec::new(),
             active: None,
             scanning: false,
@@ -136,6 +152,7 @@ impl State {
             desktop_capture: None,
             pending: 0,
             tab: Tab::NowPlaying,
+            settings_open: false,
             logs: logging::snapshot(),
             log_version: logging::version(),
             frame: 0.0,
@@ -238,11 +255,18 @@ impl State {
     }
 
     pub fn start_scan(&mut self) {
-        if self.scanning {
-            return;
-        }
         self.scanning = true;
-        self.scan.request((), |_| sonos::discover());
+        let interface = self.network.interface.as_ref().map(|iface| iface.ip);
+        self.scan.request(interface, sonos::discover);
+    }
+
+    /// Re-enumerates network cards and applies the saved/effective card to the media server.
+    pub fn refresh_network(&mut self) {
+        self.interfaces = network::interfaces();
+        self.network = network::choose(&self.interfaces, self.network_interface.as_deref());
+        if let Some(server) = &self.server {
+            server.set_ip(self.network.ip);
+        }
     }
 
     pub fn start_library_scan(&mut self) {
@@ -277,9 +301,11 @@ pub fn setup(s: &mut State, waker: Waker) {
     if let Some(path) = logging::file_path() {
         logging::push(format!("Log file: {}", path.display()));
     }
+    load_prefs(s);
+    s.refresh_network();
+    log_network(s);
     s.start_scan();
     s.start_library_scan();
-    load_navidrome_prefs(s);
     if saved_navidrome_config(s).is_some_and(|config| config.is_complete()) {
         begin_navidrome_scan(s);
     }
@@ -535,6 +561,59 @@ pub fn select_speaker(s: &mut State, index: usize, tx: &mut Tx) {
 pub fn scan_again(s: &mut State, tx: &mut Tx) {
     s.start_scan();
     tx.request_poll();
+}
+
+/// Opens the Settings dialog and refreshes the network-card list.
+pub fn open_settings(s: &mut State, tx: &mut Tx) {
+    if !s.demo {
+        s.refresh_network();
+    }
+    s.settings_open = true;
+    tx.instant();
+}
+
+/// Closes the Settings dialog.
+pub fn close_settings(s: &mut State, tx: &mut Tx) {
+    s.settings_open = false;
+    tx.instant();
+}
+
+/// Picks the network card used for SSDP discovery and media URLs, saves it and rescans.
+pub fn select_network_interface(s: &mut State, tx: &mut Tx, name: Option<String>) {
+    if s.network_interface == name {
+        return;
+    }
+    s.network_interface = name;
+    if s.demo {
+        s.network = network::choose(&s.interfaces, s.network_interface.as_deref());
+    } else {
+        save_network_pref(s);
+        s.refresh_network();
+        log_network(s);
+        s.start_scan();
+    }
+    if let Some(iface) = &s.network.interface {
+        s.toast(format!(
+            "Using network card {} ({}){}.",
+            iface.name,
+            iface.ip,
+            if s.network.automatic { ", automatic" } else { "" }
+        ));
+    }
+    tx.request_poll();
+}
+
+fn log_network(s: &State) {
+    let choice = match &s.network.interface {
+        Some(iface) => format!(
+            "{} ({}){}",
+            iface.name,
+            iface.ip,
+            if s.network.automatic { " [automatic]" } else { "" }
+        ),
+        None => format!("{} (no interface detected)", s.network.ip),
+    };
+    logging::push(format!("Network card: {choice}"));
 }
 
 /// Runs a speaker command on a worker thread and reports failures in the toast bar.
@@ -866,7 +945,7 @@ fn start_desktop_audio(s: &mut State) {
                 volume: s.volume,
                 track_no: 0,
             };
-            let url = server.stream_url_for(&speaker);
+            let url = server.stream_url();
             logging::push(format!("PC audio stream URL: {url}"));
             send_desktop_stream(s, speaker, url);
         }
@@ -950,7 +1029,7 @@ pub fn nudge_volume(s: &mut State, delta: f32) {
 
 const PREFS_APP: &str = "dev.rustonos.app";
 
-fn navidrome_prefs() -> rune::prefs::Prefs {
+fn prefs() -> rune::prefs::Prefs {
     rune::prefs::Prefs::open(PREFS_APP)
 }
 
@@ -959,8 +1038,8 @@ fn saved_navidrome_config(s: &State) -> Option<navidrome::Config> {
     config.is_complete().then_some(config)
 }
 
-fn load_navidrome_prefs(s: &mut State) {
-    let prefs = navidrome_prefs();
+fn load_prefs(s: &mut State) {
+    let prefs = prefs();
     if let Some(value) = prefs.get::<String>("navidrome_url") {
         s.nav_url.text = value;
     }
@@ -970,13 +1049,33 @@ fn load_navidrome_prefs(s: &mut State) {
     if let Some(value) = prefs.get::<String>("navidrome_password") {
         s.nav_password.text = value;
     }
+    s.network_interface = prefs
+        .get::<String>("network_interface")
+        .filter(|name| !name.is_empty());
 }
 
 fn save_navidrome_prefs(s: &State) {
-    let mut prefs = navidrome_prefs();
-    let _ = prefs.set("navidrome_url", &s.nav_url.text);
-    let _ = prefs.set("navidrome_user", &s.nav_user.text);
-    let _ = prefs.set("navidrome_password", &s.nav_password.text);
+    let mut prefs = prefs();
+    if let Err(err) = prefs.set("navidrome_url", &s.nav_url.text) {
+        logging::push(format!("Could not save Navidrome URL: {err}"));
+    }
+    if let Err(err) = prefs.set("navidrome_user", &s.nav_user.text) {
+        logging::push(format!("Could not save Navidrome username: {err}"));
+    }
+    if let Err(err) = prefs.set("navidrome_password", &s.nav_password.text) {
+        logging::push(format!("Could not save Navidrome password: {err}"));
+    }
+}
+
+fn save_network_pref(s: &State) {
+    let mut prefs = prefs();
+    let result = match s.network_interface.as_deref() {
+        Some(name) => prefs.set("network_interface", name),
+        None => prefs.remove("network_interface"),
+    };
+    if let Err(err) = result {
+        logging::push(format!("Could not save network card preference: {err}"));
+    }
 }
 
 fn begin_navidrome_scan(s: &mut State) {
@@ -1364,6 +1463,25 @@ impl State {
         }
         if kind == "drop" {
             self.drop_hover = true;
+        }
+        if kind == "settings" {
+            self.settings_open = true;
+            self.interfaces = vec![
+                network::Interface {
+                    name: "vEthernet (Default Switch)".into(),
+                    ip: Ipv4Addr::new(192, 168, 112, 1),
+                },
+                network::Interface {
+                    name: "vEthernet (NatDev)".into(),
+                    ip: Ipv4Addr::new(192, 168, 50, 1),
+                },
+                network::Interface {
+                    name: "Ethernet".into(),
+                    ip: Ipv4Addr::new(192, 168, 68, 66),
+                },
+            ];
+            self.network_interface = Some("Ethernet".into());
+            self.network = network::choose(&self.interfaces, self.network_interface.as_deref());
         }
         self.rebuild_visible();
     }

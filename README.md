@@ -10,6 +10,9 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
 ## What it does
 
 - **Finds Sonos players** on your network automatically (SSDP) and lists each room in the sidebar.
+  If the PC has several network cards (Hyper-V/WSL/VPN virtual adapters, for example), open
+  **Settings** at the bottom of the sidebar and pick the Ethernet or Wi-Fi card on the Sonos
+  network: discovery and the embedded media server then use that card's IPv4 address.
 - **Builds a library** from your Music folder, from files and folders you add or drop on the
   window, and optionally from a **Navidrome (Subsonic) server**. Press **Navidrome** in the
   Library to enter the server URL, username and password: the whole catalogue is loaded with its
@@ -57,7 +60,10 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
 ## Using Rustonos
 
 1. **Pick a speaker** in the sidebar. If none is listed, check that the PC and Sonos are on the
-   same network and press **Rescan**.
+   same network and press **Rescan**. On a PC with VM/VPN virtual adapters, open **Settings** at
+   the bottom of the sidebar and select the real Ethernet or Wi-Fi card (for example the one with
+   the `192.168.x.x` LAN address); Rustonos rescans and streams on that card. The choice is saved
+   in `prefs.json`.
 2. Open **Library**. Rustonos scans your Music folder at launch. Press **Add music** to pick audio
    files, or drag files and folders onto the window from Explorer. MP3, FLAC, M4A/AAC, WAV, AIFF,
    OGG/Opus and WMA are included.
@@ -93,15 +99,16 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
 
 ## How it works
 
-- **Discovery**: an SSDP `M-SEARCH` for `urn:schemas-upnp-org:device:ZonePlayer:1`, then each
-  player's device description XML is read for its room name, model and AVTransport /
+- **Discovery**: an SSDP `M-SEARCH` for `urn:schemas-upnp-org:device:ZonePlayer:1`, sent on the
+  network card selected in Settings (or the best physical private-LAN card in automatic mode),
+  then each player's device description XML is read for its room name, model and AVTransport /
   RenderingControl control URLs.
 - **Playback**: `RemoveAllTracksFromQueue` → `AddURIToQueue` for each track with DIDL-Lite
   metadata → `SetAVTransportURI` to `x-rincon-queue:<UDN>#0` → `Seek TRACK_NR` → `Play`.
 - **Media server**: an embedded `tiny_http` server bound on a random port serves
   `/media/<id>.<ext>` with byte-range support, `206 Partial Content` and DLNA headers so Sonos can
-  stream and seek. URLs use this PC's LAN IPv4 address. Navidrome tracks are proxied from the
-  Subsonic `stream` endpoint through the same server, forwarding `Range` requests.
+  stream and seek. URLs use the selected network card's IPv4 address. Navidrome tracks are proxied
+  from the Subsonic `stream` endpoint through the same server, forwarding `Range` requests.
 - **Navidrome**: the Subsonic XML API (`ping`, `search3` with an album-list fallback,
   `getRandomSongs`, `getCoverArt`) is called over HTTP or HTTPS (rustls) with salted MD5 token
   authentication, so the password never appears in a URL. Cover art is fetched in background tasks
@@ -144,8 +151,8 @@ cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 ```
 
 Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `navidrome`, `queue`, `empty`,
-`library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`. They use fixture data
-and do not touch the network.
+`library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`. They use
+fixture data and do not touch the network.
 
 Source layout:
 
@@ -157,6 +164,7 @@ Source layout:
 | `src/http.rs` | Shared HTTPS-capable rustls HTTP agent for Navidrome calls and streams |
 | `src/navidrome.rs` | Subsonic/Navidrome XML API client, track and cover-art helpers |
 | `src/server.rs` | Embedded HTTP media server with Range/DLNA, remote proxy and live-stream support |
+| `src/network.rs` | Network-card enumeration, automatic/manual selection and preference wiring |
 | `src/desktop.rs` | Windows WASAPI loopback capture, live WAV buffer and stream reader |
 | `src/logging.rs` | In-app log ring buffer and persistent log file |
 | `src/sonos.rs` | SSDP discovery, description parsing, SOAP calls, DIDL |

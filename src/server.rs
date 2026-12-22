@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -18,7 +18,8 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 use crate::desktop::AudioStream;
 use crate::library::content_type;
 use crate::logging;
-use crate::model::{Speaker, Track};
+use crate::model::Track;
+use crate::network;
 
 #[derive(Clone)]
 enum MediaEntry {
@@ -32,7 +33,8 @@ enum MediaEntry {
 pub struct MediaServer {
     port: u16,
     stream_port: u16,
-    ip: String,
+    /// Local IPv4 handed to speakers in media/stream URLs; updated from Settings.
+    ip: Arc<RwLock<IpAddr>>,
     files: Arc<Mutex<HashMap<u64, MediaEntry>>>,
     stream: Arc<AudioStream>,
 }
@@ -86,14 +88,29 @@ impl MediaServer {
             })
             .map_err(|e| format!("Audio stream thread failed: {e}"))?;
 
-        let ip = local_ipv4().to_string();
+        let ip = network::choose(&network::interfaces(), None).ip;
         Ok(Self {
             port,
             stream_port,
-            ip,
+            ip: Arc::new(RwLock::new(ip)),
             files,
             stream,
         })
+    }
+
+    /// Changes the card IP used in URLs handed to speakers.
+    pub fn set_ip(&self, ip: IpAddr) {
+        match self.ip.write() {
+            Ok(mut current) => *current = ip,
+            Err(poisoned) => *poisoned.into_inner() = ip,
+        }
+    }
+
+    fn current_ip(&self) -> IpAddr {
+        match self.ip.read() {
+            Ok(ip) => *ip,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
     }
 
     pub fn register(&self, tracks: &[Track]) {
@@ -117,12 +134,15 @@ impl MediaServer {
     pub fn url_for(&self, track: &Track) -> String {
         format!(
             "http://{}:{}/media/{}.{}",
-            self.ip, self.port, track.id, track.ext
+            self.current_ip(),
+            self.port,
+            track.id,
+            track.ext
         )
     }
 
     pub fn base_url(&self) -> String {
-        format!("http://{}:{}", self.ip, self.port)
+        format!("http://{}:{}", self.current_ip(), self.port)
     }
 
     /// Live desktop-audio buffer served at `/stream.wav`.
@@ -130,10 +150,9 @@ impl MediaServer {
         Arc::clone(&self.stream)
     }
 
-    /// Stream URL using the local address that routes to this speaker.
-    pub fn stream_url_for(&self, speaker: &Speaker) -> String {
-        let ip = local_ipv4_for(&speaker.av_control);
-        format!("http://{ip}:{}/stream.wav", self.stream_port)
+    /// Live stream URL on the selected network card.
+    pub fn stream_url(&self) -> String {
+        format!("http://{}:{}/stream.wav", self.current_ip(), self.stream_port)
     }
 }
 
@@ -517,61 +536,6 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end - start + 1))
 }
 
-/// Best local IPv4 address for reaching a speaker described by its control URL.
-fn local_ipv4_for(control_url: &str) -> IpAddr {
-    if let Some(host) = control_url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .and_then(|rest| rest.split('/').next())
-        .and_then(|host_port| host_port.split(':').next())
-    {
-        if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            // UDP connect picks the source address without sending a packet.
-            if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-                if sock.connect(SocketAddr::from((ip, 1400))).is_ok() {
-                    if let Ok(SocketAddr::V4(addr)) = sock.local_addr() {
-                        let local = *addr.ip();
-                        if !local.is_loopback() && !local.is_unspecified() {
-                            return IpAddr::V4(local);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    local_ipv4()
-}
-
-/// Best LAN IPv4 address to hand to speakers.
-fn local_ipv4() -> IpAddr {
-    let mut fallback = None;
-    if let Ok(interfaces) = if_addrs::get_if_addrs() {
-        for iface in interfaces {
-            let IpAddr::V4(v4) = iface.ip() else { continue };
-            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
-                continue;
-            }
-            // Prefer private ranges; those are what a home LAN uses.
-            if v4.is_private() {
-                return IpAddr::V4(v4);
-            }
-            fallback.get_or_insert(v4);
-        }
-    }
-    if let Some(v4) = fallback {
-        return IpAddr::V4(v4);
-    }
-    // No interface list: ask the routing table which source address it would use.
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(SocketAddr::V4(addr)) = sock.local_addr() {
-                return IpAddr::V4(*addr.ip());
-            }
-        }
-    }
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +562,33 @@ mod http_tests {
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).unwrap();
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn selected_network_card_ip_is_used_in_urls() {
+        let server = MediaServer::start().unwrap();
+        let selected: IpAddr = "192.168.68.66".parse().unwrap();
+        server.set_ip(selected);
+        let track = Track {
+            id: 4242,
+            path: "x.mp3".into(),
+            title: "Test".into(),
+            artist: "Test".into(),
+            album: "Test".into(),
+            secs: 1,
+            ext: "mp3".into(),
+            cover_id: None,
+            remote_url: None,
+        };
+        assert_eq!(
+            server.url_for(&track),
+            format!("http://192.168.68.66:{}/media/4242.mp3", server.port)
+        );
+        assert_eq!(server.base_url(), format!("http://192.168.68.66:{}", server.port));
+        assert_eq!(
+            server.stream_url(),
+            format!("http://192.168.68.66:{}/stream.wav", server.stream_port)
+        );
     }
 
     #[test]

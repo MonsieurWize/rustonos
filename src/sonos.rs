@@ -1,7 +1,7 @@
 //! Sonos over UPnP: SSDP discovery, device description parsing and AVTransport /
 //! RenderingControl SOAP calls.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -37,10 +37,16 @@ fn slow_agent() -> ureq::Agent {
 }
 
 /// Finds Sonos players on the local network with SSDP, then reads their descriptions.
-/// Blocking: call it off the UI thread. Returns an empty list when nothing answers.
-pub fn discover() -> Vec<Speaker> {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return Vec::new();
+/// `interface` is the IPv4 address of the network card to send the multicast on; `None` uses
+/// the OS default route. Blocking: call it off the UI thread. Returns an empty list when nothing
+/// answers.
+pub fn discover(interface: Option<Ipv4Addr>) -> Vec<Speaker> {
+    let sock = match discovery_socket(interface) {
+        Ok(sock) => sock,
+        Err(err) => {
+            logging::push(format!("SSDP socket failed: {err}"));
+            return Vec::new();
+        }
     };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(450)));
     let message = format!(
@@ -81,6 +87,24 @@ pub fn discover() -> Vec<Speaker> {
     }
     speakers.sort_by(|a, b| a.room.to_lowercase().cmp(&b.room.to_lowercase()));
     speakers
+}
+
+/// Builds the UDP socket used for SSDP. Binding the multicast interface is what makes
+/// multi-homed Windows PCs send M-SEARCH out of the selected Ethernet/Wi-Fi card instead of a
+/// Hyper-V or VPN adapter.
+fn discovery_socket(interface: Option<Ipv4Addr>) -> std::io::Result<UdpSocket> {
+    let Some(ip) = interface else {
+        return UdpSocket::bind("0.0.0.0:0");
+    };
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
+    socket.set_multicast_if_v4(&ip)?;
+    Ok(socket.into())
 }
 
 fn header(message: &str, name: &str) -> Option<String> {
