@@ -7,11 +7,11 @@ use rune::{
     Shape, SurfaceFit, TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
 };
 
-use rune_kit::{ScrollBar, ScrollBarStyle};
+use rune_kit::{Kit, MenuItem, PaletteSeed, ScrollBar, ScrollBarStyle, context_menu};
 
 use crate::app::{self, Showing, State};
 use crate::logging;
-use crate::model::{Tab, Track, clock, hash_str};
+use crate::model::{Tab, Track, TransportKind, clock, hash_str};
 
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
 pub const TITLEBAR_H: f32 = 34.0;
@@ -415,7 +415,94 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.settings_open {
         root = root.child(settings_dialog(s, &p, dark));
     }
-    root
+    let mut overlays = Vec::new();
+    if s.track_menu.is_some() {
+        track_context_menu(s, &p, dark, &mut overlays);
+    }
+    rune_kit::root(root, overlays)
+}
+
+fn menu_kit(p: &Palette, dark: bool) -> Kit {
+    let mut kit = Kit::from_palette(PaletteSeed {
+        bg: p.bg,
+        fg: p.text,
+        accent: p.accent,
+    });
+    kit.c.layer_01 = p.surface;
+    kit.c.surface_raised = p.surface;
+    kit.c.text_base = p.text;
+    kit.c.text_muted = p.muted;
+    kit.c.text_faint = p.faint;
+    kit.c.icon_base = p.muted;
+    kit.c.icon_muted = p.muted;
+    kit.c.icon_faint = p.faint;
+    kit.c.border_base = p.border;
+    kit.c.border_muted = p.hairline;
+    kit.c.std_border = p.border;
+    kit.c.hover = p.hover;
+    kit.c.pressed = p.press;
+    kit.ty.ui_compact = BUTTON;
+    kit.ty.small = SMALL;
+    kit.radius.md = 10.0;
+    kit.dark = dark;
+    kit
+}
+
+fn track_context_menu(s: &State, p: &Palette, dark: bool, overlays: &mut Vec<El>) {
+    let Some(menu) = &s.track_menu else {
+        return;
+    };
+    let Some(track) = s.library.iter().find(|track| track.id == menu.track_id) else {
+        return;
+    };
+    let track_id = track.id;
+    let end_error = app::queue_action_status(s, track_id, app::QueueAction::End).err();
+    let next_error = app::queue_action_status(s, track_id, app::QueueAction::Next).err();
+    let kit = menu_kit(p, dark);
+    let item = |key: &'static str, label: &'static str, icon_kind: Icon, error: Option<String>| {
+        let mut item = MenuItem::new(label)
+            .key(key)
+            .lead(icon(icon_kind, 14.0, p.muted));
+        if let Some(error) = error {
+            item = item.aria_disabled(true).description(error);
+        }
+        item
+    };
+    let add = item(
+        "library-add-queue",
+        "Add to queue",
+        Icon::Queue,
+        end_error,
+    )
+    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+        app::queue_track(s, track_id, app::QueueAction::End);
+        tx.instant();
+    });
+    let next = item(
+        "library-play-next",
+        "Play next",
+        Icon::Next,
+        next_error,
+    )
+    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+        app::queue_track(s, track_id, app::QueueAction::Next);
+        tx.instant();
+    });
+    let playlist = item("library-add-playlist", "Add to playlist", Icon::Plus, None)
+        .on_select_tx(|s: &mut State, tx: &mut Tx| app::close_track_menu(s, tx));
+    context_menu("library-track-menu", el(), Some(menu.point))
+        .label(format!("Actions for {}", track.title))
+        .min_width(240.0)
+        .max_width(360.0)
+        .surface_fill(p.surface)
+        .border_color(p.border)
+        .selected_fill(p.accent_soft)
+        .modal_secondary_repost(true)
+        .item(add)
+        .item(next)
+        .item(playlist)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| app::close_track_menu(s, tx))
+        .build_overlay(&kit, overlays);
 }
 
 // ---------------------------------------------------------------------------
@@ -1348,7 +1435,21 @@ fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
                 .truncate(),
             )
     } else if showing.from_queue && !s.queue.is_empty() {
-        queue_strip(s, p)
+        if s.playback.transport == TransportKind::SonosQueue {
+            queue_strip(s, p)
+        } else {
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(text("DIRECT PLAYBACK").font(OVERLINE).color(p.faint))
+                .child(
+                    text("Right-click a Library track to add it to the Sonos queue.")
+                        .font(SMALL)
+                        .color(p.muted)
+                        .truncate(),
+                )
+        }
     } else {
         row()
             .w_full()
@@ -2111,8 +2212,9 @@ fn library_row(s: &State, p: &Palette, visible_index: usize) -> El {
         && s.now_track.as_ref().map(|t| t.id) == Some(track.id);
     let playing = is_current && s.playback.is_playing();
     let palette = *p;
+    let track_id = track.id;
     row()
-        .key(format!("lib-row-{}", track.id))
+        .key(format!("lib-row-{}-{}", visible_index, track.id))
         .role("button")
         .label(format!("Play {} by {}", track.title, track.artist))
         .focusable(true)
@@ -2131,6 +2233,9 @@ fn library_row(s: &State, p: &Palette, visible_index: usize) -> El {
         .hover_fill(if is_current { p.accent_soft } else { p.hover })
         .press_fill(p.press)
         .on_press(move |s: &mut State| app::play_from_library(s, library_index))
+        .on_secondary_press(move |s: &mut State, point, tx: &mut Tx| {
+            app::open_track_menu(s, track_id, point, tx);
+        })
         .child(el().w(24.0).center().child(if playing {
             eq_bars(3.0, p.accent, &palette)
         } else {
@@ -2298,7 +2403,8 @@ fn queue(s: &State, p: &Palette) -> El {
                                 56.0,
                                 |s: &State, i| {
                                     format!(
-                                        "q-{}",
+                                        "q-{}-{}",
+                                        i,
                                         s.queue.get(i).map(|t| t.id).unwrap_or_default()
                                     )
                                     .into()
@@ -2331,7 +2437,7 @@ fn queue_row(s: &State, p: &Palette, index: usize) -> El {
     let playing = is_current && s.playback.is_playing();
     let palette = *p;
     row()
-        .key(format!("q-row-{}", track.id))
+        .key(format!("q-row-{}-{}", index, track.id))
         .role("button")
         .label(format!("Play {} by {}", track.title, track.artist))
         .a11y_selected(is_current)

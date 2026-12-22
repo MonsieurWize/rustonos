@@ -68,8 +68,14 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
    files, or drag files and folders onto the window from Explorer. MP3, FLAC, M4A/AAC, WAV, AIFF,
    OGG/Opus and WMA are included.
 3. **Click a track** to play only that track directly on Sonos, without building a queue from the
-   visible library. **Lire aléatoire** plays a random selection from the whole library (or from the
-   connected Navidrome catalogue).
+   visible library. **Right-click a track** for **Add to queue**, **Play next**, and **Add to
+   playlist** (the playlist action is a placeholder for now). Add to queue appends to the current
+   Sonos queue; Play next inserts immediately after the current track without interrupting it.
+   During direct playback, either action converts the current and selected tracks into a real
+   two-track queue while preserving the current position and playing/paused state. If nothing is
+   playing, either action starts the selected track in a new one-track Sonos queue. Duplicate tracks
+   are supported and the queue is capped at 150 tracks. **Lire aléatoire** plays a random selection
+   from the whole library (or from the connected Navidrome catalogue).
 4. **Navidrome**: open the Library, press **Navidrome**, fill in the server URL (for example
    `http://192.168.1.10:4533`), username and password, then **Connect**. Rustonos reads all songs
    and album art and adds them to the library next to local tracks; **Sync** refreshes them, and
@@ -110,7 +116,10 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
 - **Playback**: a library selection plays one track directly with `SetAVTransportURI` (DIDL-Lite
   metadata) → `Play`, without adding it to the Sonos queue. Random play and explicit queue actions
   use `RemoveAllTracksFromQueue` → `AddURIToQueue` for each track with DIDL-Lite metadata →
-  `SetAVTransportURI` to `x-rincon-queue:<RINCON_ID>#0` → `Seek TRACK_NR` → `Play`.
+  `SetAVTransportURI` to `x-rincon-queue:<RINCON_ID>#0` → `Seek TRACK_NR` → `Play`. Right-click
+  additions to an existing Rustonos queue use a single `AddURIToQueue`; direct playback is paused,
+  converted to a queue, seeked to its previous position, and restored to its previous transport
+  state.
 - **Media server**: an embedded `tiny_http` server bound on a random port serves
   `/media/<id>.<ext>` with byte-range support, `206 Partial Content` and DLNA headers so Sonos can
   stream and seek. URLs use the selected network card's IPv4 address. Navidrome tracks are proxied
@@ -158,9 +167,9 @@ cargo run -- --snap now.png --scene now --size 1180x760
 cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 ```
 
-Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `navidrome`, `queue`, `empty`,
-`library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`. They use
-fixture data and do not touch the network.
+Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `library-menu`, `navidrome`, `queue`,
+`empty`, `library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`.
+They use fixture data and do not touch the network.
 
 Source layout:
 

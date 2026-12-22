@@ -30,6 +30,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("desktop", |s| s.load_demo("desktop")),
     ("logs", |s| s.load_demo("logs")),
     ("library", |s| s.load_demo("library")),
+    ("library-menu", |s| s.load_demo("library-menu")),
     ("navidrome", |s| s.load_demo("navidrome")),
     ("queue", |s| s.load_demo("queue")),
     ("empty", |s| s.load_demo("empty")),

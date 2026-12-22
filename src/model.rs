@@ -47,6 +47,14 @@ impl Track {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransportKind {
+    #[default]
+    Unknown,
+    Direct,
+    SonosQueue,
+}
+
 /// What the speaker reports about its transport.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playback {
@@ -63,6 +71,7 @@ pub struct Playback {
     /// 1-based queue track number reported by the speaker, 0 when unknown.
     pub track_no: u32,
     pub rustonos_track_id: Option<u64>,
+    pub transport: TransportKind,
 }
 
 impl Playback {
