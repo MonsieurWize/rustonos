@@ -238,6 +238,11 @@ pub struct State {
     playback_generation: u64,
     queue_edit_in_flight: bool,
     queue_edit_generation: u64,
+    /// Frame clock when `playback.position` was last confirmed by the speaker or a command.
+    position_synced_at: f64,
+    /// Consecutive status samples pointing away from the mirrored queue; avoids treating one
+    /// transient `TRANSITIONING` sample between queue tracks as an external playback change.
+    external_change_streak: u8,
     restore: Restore,
     /// (speaker id, status result): stale answers from a previously selected speaker are dropped.
     pub status: Latest<(String, Result<Playback, String>)>,
@@ -323,6 +328,8 @@ impl State {
             playback_generation: 0,
             queue_edit_in_flight: false,
             queue_edit_generation: 0,
+            position_synced_at: 0.0,
+            external_change_streak: 0,
             restore: Restore::default(),
             status: Latest::default(),
             volume: 0.35,
@@ -586,6 +593,25 @@ enum QueueCurrent {
     Stale,
 }
 
+fn text_matches(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Some Sonos firmware rewrites queue item ids and resource URLs when reporting
+/// `GetPositionInfo`, so metadata is a second way to recognize one of our queue tracks.
+fn track_matches_playback(track: &Track, playback: &Playback) -> bool {
+    if playback.title.trim().is_empty() || !text_matches(&track.title, &playback.title) {
+        return false;
+    }
+    let artist_ok = playback.artist.trim().is_empty()
+        || track.artist.trim().is_empty()
+        || text_matches(&track.artist, &playback.artist);
+    let album_ok = playback.album.trim().is_empty()
+        || track.album.trim().is_empty()
+        || text_matches(&track.album, &playback.album);
+    artist_ok && album_ok
+}
+
 fn queue_current_index(queue: &[Track], playback: &Playback) -> QueueCurrent {
     let by_number = playback.track_no.checked_sub(1).and_then(|index| {
         let index = index as usize;
@@ -597,23 +623,43 @@ fn queue_current_index(queue: &[Track], playback: &Playback) -> QueueCurrent {
     if let Some(index) = by_number {
         return QueueCurrent::Found(index);
     }
-    if playback.track_no != 0 {
-        return if playback.rustonos_track_id.is_some() {
+    if let Some(track_id) = playback.rustonos_track_id {
+        let mut matches = queue
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| track.id == track_id);
+        if let (Some((index, _)), None) = (matches.next(), matches.next()) {
+            return QueueCurrent::Found(index);
+        }
+    }
+    let by_number_metadata = playback.track_no.checked_sub(1).and_then(|index| {
+        let index = index as usize;
+        queue
+            .get(index)
+            .filter(|track| track_matches_playback(track, playback))
+            .map(|_| index)
+    });
+    if let Some(index) = by_number_metadata {
+        return QueueCurrent::Found(index);
+    }
+    let mut by_metadata = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| track_matches_playback(track, playback));
+    if let (Some((index, _)), None) = (by_metadata.next(), by_metadata.next()) {
+        return QueueCurrent::Found(index);
+    }
+    if playback.rustonos_track_id.is_some() {
+        let duplicated_in_queue = queue
+            .iter()
+            .any(|track| Some(track.id) == playback.rustonos_track_id);
+        return if playback.track_no != 0 || duplicated_in_queue {
             QueueCurrent::Stale
         } else {
             QueueCurrent::Pending
         };
     }
-    let mut matches = queue
-        .iter()
-        .enumerate()
-        .filter(|(_, track)| Some(track.id) == playback.rustonos_track_id);
-    let first = matches.next().map(|(index, _)| index);
-    match (first, matches.next()) {
-        (Some(index), None) => QueueCurrent::Found(index),
-        (Some(_), Some(_)) => QueueCurrent::Stale,
-        (None, _) => QueueCurrent::Pending,
-    }
+    QueueCurrent::Pending
 }
 
 fn playback_changed_externally(
@@ -625,21 +671,39 @@ fn playback_changed_externally(
     let reported_track = playback.rustonos_track_id;
     match (previous.transport, playback.transport) {
         (TransportKind::SonosQueue, TransportKind::SonosQueue) => {
+            let Some(reported) = reported_track else {
+                return false;
+            };
+            let known_track = queue.iter().any(|track| track.id == reported)
+                || queue
+                    .iter()
+                    .any(|track| track_matches_playback(track, playback));
             current_track.is_some()
-                && reported_track.is_some()
                 && playback.track_no != 0
-                && queue
-                    .get(playback.track_no.saturating_sub(1) as usize)
-                    .is_some_and(|track| Some(track.id) != reported_track)
+                && !known_track
         }
         (TransportKind::Direct, TransportKind::Direct) => {
             current_track.is_some()
                 && reported_track.is_some()
                 && current_track != reported_track
         }
-        (TransportKind::SonosQueue, TransportKind::Direct)
-        | (TransportKind::Direct, TransportKind::SonosQueue) => {
-            current_track.is_some() && reported_track.is_some()
+        (TransportKind::SonosQueue, TransportKind::Direct) => {
+            let direct_single_track = queue.len() == 1
+                && reported_track.is_some()
+                && reported_track == Some(queue[0].id);
+            current_track.is_some()
+                && (reported_track.is_some() || playback.has_track())
+                && !direct_single_track
+        }
+        (TransportKind::Direct, TransportKind::SonosQueue) => {
+            let Some(reported) = reported_track else {
+                return false;
+            };
+            let known_track = queue.iter().any(|track| track.id == reported)
+                || queue
+                    .iter()
+                    .any(|track| track_matches_playback(track, playback));
+            current_track.is_some() && !known_track
         }
         _ => false,
     }
@@ -659,7 +723,7 @@ fn reconcile_direct_mirror(queue: &[Track], playback: &Playback) -> DirectMirror
     }
 }
 
-fn reconcile_queue_status(s: &mut State, playback: &Playback) {
+fn reconcile_queue_status(s: &mut State, playback: &mut Playback) {
     match playback.transport {
         TransportKind::SonosQueue => {
             if !s.queue_mirror_valid {
@@ -667,14 +731,20 @@ fn reconcile_queue_status(s: &mut State, playback: &Playback) {
             }
             match queue_current_index(&s.queue, playback) {
                 QueueCurrent::Found(index) => {
+                    let track = s.queue[index].clone();
+                    let changed = s.current != Some(index)
+                        || s.now_track.as_ref() != Some(&track);
                     s.current = Some(index);
-                    s.now_track = Some(s.queue[index].clone());
+                    s.now_track = Some(track.clone());
+                    playback.rustonos_track_id = Some(track.id);
+                    if changed {
+                        s.seek_preview = None;
+                        s.request_covers(std::slice::from_ref(&track));
+                        remember_last_track(s, track.id);
+                    }
                 }
                 QueueCurrent::Pending => {}
-                QueueCurrent::Stale => {
-                    s.queue_mirror_valid = false;
-                    s.track_menu = None;
-                }
+                QueueCurrent::Stale => {}
             }
         }
         TransportKind::Direct => {
@@ -685,13 +755,16 @@ fn reconcile_queue_status(s: &mut State, playback: &Playback) {
                 DirectMirrorOutcome::AdoptOneTrack => {
                     s.current = Some(0);
                     s.now_track = Some(s.queue[0].clone());
+                    playback.rustonos_track_id = Some(s.queue[0].id);
                 }
                 DirectMirrorOutcome::Invalidate => {
-                    s.queue_mirror_valid = false;
-                    s.queue.clear();
-                    s.current = None;
-                    s.now_track = None;
-                    s.track_menu = None;
+                    if playback.has_track() {
+                        s.queue_mirror_valid = false;
+                        s.queue.clear();
+                        s.current = None;
+                        s.now_track = None;
+                        s.track_menu = None;
+                    }
                 }
             }
         }
@@ -832,24 +905,31 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // one of our commands was still changing the speaker state.
         if current && s.pending == 0 {
             match result {
-                Ok(playback) => {
+                Ok(mut playback) => {
                     if !s.dragging_volume && playback.volume >= 0.0 {
                         s.volume = playback.volume;
                     }
-                    let externally_changed = playback_changed_externally(
-                        &s.queue,
-                        &s.playback,
-                        s.now_track.as_ref().map(|track| track.id),
-                        &playback,
-                    );
-                    if externally_changed {
-                        s.queue_mirror_valid = false;
-                        s.queue.clear();
-                        s.current = None;
-                        s.now_track = None;
-                        s.track_menu = None;
+                    let external_candidate = s.queue_mirror_valid
+                        && playback_changed_externally(
+                            &s.queue,
+                            &s.playback,
+                            s.now_track.as_ref().map(|track| track.id),
+                            &playback,
+                        );
+                    if external_candidate {
+                        s.external_change_streak = s.external_change_streak.saturating_add(1);
+                        if s.external_change_streak >= 2 {
+                            logging::push("Playback changed outside Rustonos; queue cleared");
+                            s.external_change_streak = 0;
+                            s.queue_mirror_valid = false;
+                            s.queue.clear();
+                            s.current = None;
+                            s.now_track = None;
+                            s.track_menu = None;
+                        }
                     } else {
-                        reconcile_queue_status(s, &playback);
+                        s.external_change_streak = 0;
+                        reconcile_queue_status(s, &mut playback);
                     }
                     if s.queue_mirror_valid {
                         if let Some(index) = s.current {
@@ -871,6 +951,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     if let Some(preview) = preview {
                         s.playback.position = preview;
                     }
+                    s.position_synced_at = now;
                 }
                 Err(err) => {
                     logging::push(format!("Speaker status failed: {}", short_error(&err)));
@@ -890,11 +971,25 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     restore_last_track(s);
 
     if s.active.is_some() {
-        if s.pending == 0 && now - s.last_request > 0.9 && !s.status.is_busy() {
+        let interval = status_poll_interval(s);
+        if s.pending == 0 && now - s.last_request > interval && !s.status.is_busy() {
             s.last_request = now;
             s.request_status();
         }
-        tx.wake_after(Duration::from_millis(if s.pending > 0 { 200 } else { 950 }));
+        if s.pending > 0 {
+            tx.wake_after(Duration::from_millis(200));
+        } else if interval < 0.5 {
+            tx.wake_after(Duration::from_millis(250));
+        } else {
+            tx.wake_after(Duration::from_millis(950));
+        }
+    }
+
+    // Interpolate the progress bar between 1 Hz speaker status samples. Paused playback does
+    // not need timer frames.
+    if s.playback.is_playing() && !s.desktop_enabled {
+        changed = true;
+        tx.wake_after(Duration::from_millis(100));
     }
 
     if let Some((_, at)) = &s.toast {
@@ -911,6 +1006,28 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 
     changed
+}
+
+fn status_poll_interval(s: &State) -> f64 {
+    if s.external_change_streak > 0 {
+        return 0.25;
+    }
+    if matches!(s.playback.state.as_str(), "TRANSITIONING") {
+        return 0.35;
+    }
+    if s.queue_mirror_valid && s.current.is_some() && s.playback.rustonos_track_id.is_none() {
+        return 0.35;
+    }
+    if s.playback.is_playing() && !s.desktop_enabled {
+        let duration = current_duration(s);
+        if duration > 0 {
+            let remaining = duration as f32 - elapsed_precise(s);
+            if remaining <= 2.0 {
+                return 0.3;
+            }
+        }
+    }
+    0.9
 }
 
 /// Starts shutdown only after Rune has accepted the quit. This avoids leaving the app in a
@@ -993,6 +1110,8 @@ impl State {
         self.current = None;
         self.now_track = None;
         self.seek_preview = None;
+        self.position_synced_at = self.frame;
+        self.external_change_streak = 0;
         self.last_request = -10.0;
         self.request_status();
     }
@@ -1407,6 +1526,7 @@ fn apply_queue_edit(s: &mut State, plan: QueueEditPlan) {
     s.playback_generation = s.playback_generation.wrapping_add(1);
     s.track_menu = None;
     s.queue_mirror_valid = true;
+    s.external_change_streak = 0;
     s.queue = plan.after;
     s.current = plan.current_after;
     s.playback.transport = TransportKind::SonosQueue;
@@ -1434,6 +1554,7 @@ fn apply_queue_edit(s: &mut State, plan: QueueEditPlan) {
                 transport: TransportKind::SonosQueue,
             };
             s.seek_preview = None;
+            s.position_synced_at = s.frame;
             s.tab = Tab::NowPlaying;
             s.request_covers(std::slice::from_ref(&track));
             remember_last_track(s, track.id);
@@ -1559,6 +1680,7 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
     s.playback_generation = s.playback_generation.wrapping_add(1);
     s.track_menu = None;
     s.queue_mirror_valid = true;
+    s.external_change_streak = 0;
     s.queue = queue.clone();
     s.current = Some(index);
     s.now_track = Some(track.clone());
@@ -1575,6 +1697,7 @@ pub fn play_queue(s: &mut State, queue: Vec<Track>, index: usize) {
         transport: TransportKind::SonosQueue,
     };
     s.seek_preview = None;
+    s.position_synced_at = s.frame;
     s.tab = Tab::NowPlaying;
     let mut art_tracks = vec![track.clone()];
     art_tracks.extend(
@@ -1757,6 +1880,7 @@ fn apply_queue_row_play(s: &mut State, plan: QueueRowPlayPlan) {
     s.playback_generation = s.playback_generation.wrapping_add(1);
     s.track_menu = None;
     s.queue_mirror_valid = true;
+    s.external_change_streak = 0;
     s.queue = plan.after;
     s.current = Some(plan.current_after);
     let track = plan.selected;
@@ -1771,6 +1895,7 @@ fn apply_queue_row_play(s: &mut State, plan: QueueRowPlayPlan) {
     s.playback.rustonos_track_id = Some(track.id);
     s.playback.transport = TransportKind::SonosQueue;
     s.seek_preview = None;
+    s.position_synced_at = s.frame;
     s.tab = Tab::NowPlaying;
     s.request_covers(std::slice::from_ref(&track));
     remember_last_track(s, track.id);
@@ -1902,6 +2027,9 @@ pub fn toggle_play(s: &mut State) {
             return;
         }
     }
+    let elapsed = elapsed_precise(s).floor() as u32;
+    s.playback.position = elapsed;
+    s.position_synced_at = s.frame;
     s.playback.state = if playing {
         "PAUSED_PLAYBACK".into()
     } else {
@@ -1916,16 +2044,36 @@ pub fn toggle_play(s: &mut State) {
     });
 }
 
+fn adopt_optimistic_track(s: &mut State, index: usize) {
+    let Some(track) = s.queue.get(index).cloned() else {
+        return;
+    };
+    let changed = s.current != Some(index) || s.now_track.as_ref() != Some(&track);
+    s.current = Some(index);
+    s.now_track = Some(track.clone());
+    s.playback.title = track.title.clone();
+    s.playback.artist = track.artist.clone();
+    s.playback.album = track.album.clone();
+    s.playback.duration = track.secs;
+    s.playback.position = 0;
+    s.playback.track_no = (index + 1) as u32;
+    s.playback.rustonos_track_id = Some(track.id);
+    s.playback.transport = TransportKind::SonosQueue;
+    s.seek_preview = None;
+    s.position_synced_at = s.frame;
+    if changed {
+        s.request_covers(std::slice::from_ref(&track));
+        remember_last_track(s, track.id);
+    }
+}
+
 pub fn next_track(s: &mut State) {
     if s.desktop_enabled || s.queue_edit_in_flight {
         return;
     }
     if let Some(i) = s.current {
         if i + 1 < s.queue.len() {
-            s.current = Some(i + 1);
-            s.now_track = Some(s.queue[i + 1].clone());
-            s.playback.position = 0;
-            s.playback.track_no = (i + 2) as u32;
+            adopt_optimistic_track(s, i + 1);
         }
     }
     run_command(s, "next", |speaker| sonos::next(&speaker));
@@ -1937,13 +2085,16 @@ pub fn previous_track(s: &mut State) {
     }
     if let Some(i) = s.current {
         if i > 0 {
-            s.current = Some(i - 1);
-            s.now_track = Some(s.queue[i - 1].clone());
-            s.playback.position = 0;
-            s.playback.track_no = i as u32;
+            adopt_optimistic_track(s, i - 1);
         }
     }
     run_command(s, "previous", |speaker| sonos::previous(&speaker));
+}
+
+pub fn preview_seek(s: &mut State, secs: u32) {
+    s.seek_preview = Some(secs);
+    s.playback.position = secs;
+    s.position_synced_at = s.frame;
 }
 
 pub fn seek_to(s: &mut State, secs: u32) {
@@ -1952,6 +2103,7 @@ pub fn seek_to(s: &mut State, secs: u32) {
     }
     s.playback.position = secs;
     s.seek_preview = None;
+    s.position_synced_at = s.frame;
     run_command(s, "seek", move |speaker| {
         sonos::seek_seconds(&speaker, secs)
     });
@@ -1962,7 +2114,7 @@ pub fn nudge_seek(s: &mut State, delta: i32) {
     if duration == 0 {
         return;
     }
-    let current = s.seek_preview.unwrap_or(s.playback.position) as i64;
+    let current = elapsed_precise(s).floor() as i64;
     let target = (current + i64::from(delta)).clamp(0, i64::from(duration)) as u32;
     seek_to(s, target);
 }
@@ -1975,6 +2127,7 @@ pub fn clear_queue(s: &mut State) {
     s.playback_generation = s.playback_generation.wrapping_add(1);
     s.track_menu = None;
     s.queue_mirror_valid = false;
+    s.external_change_streak = 0;
     stop_desktop_capture(s);
     s.restore = Restore::default();
     write_last_track(&mut prefs(), None);
@@ -1982,6 +2135,7 @@ pub fn clear_queue(s: &mut State) {
     s.current = None;
     s.now_track = None;
     s.seek_preview = None;
+    s.position_synced_at = s.frame;
     s.playback = Playback {
         volume: s.playback.volume,
         ..Playback::default()
@@ -2062,6 +2216,7 @@ fn start_desktop_audio(s: &mut State) {
                 rustonos_track_id: None,
                 transport: TransportKind::Direct,
             };
+            s.position_synced_at = s.frame;
             logging::push(format!("PC audio stream URL: {url}"));
             send_desktop_stream(s, speaker, url);
         }
@@ -2079,6 +2234,7 @@ fn stop_desktop_audio(s: &mut State) {
     }
     stop_desktop_capture(s);
     s.seek_preview = None;
+    s.position_synced_at = s.frame;
     s.playback = Playback {
         volume: s.playback.volume,
         ..Playback::default()
@@ -2378,6 +2534,25 @@ pub fn current_duration(s: &State) -> u32 {
     s.playback.duration
 }
 
+/// Elapsed time including local interpolation since the last 1 Hz status sample.
+fn elapsed_precise(s: &State) -> f32 {
+    if let Some(preview) = s.seek_preview {
+        return preview as f32;
+    }
+    let base = s.playback.position as f32;
+    if !s.playback.is_playing() || s.desktop_enabled {
+        return base;
+    }
+    let delta = (s.frame - s.position_synced_at).max(0.0) as f32;
+    let elapsed = base + delta;
+    let duration = current_duration(s);
+    if duration > 0 {
+        elapsed.min(duration as f32)
+    } else {
+        elapsed
+    }
+}
+
 /// What the Now Playing screen should show: our own queue metadata when we started the
 /// track, otherwise whatever the speaker reported.
 pub struct Showing {
@@ -2385,7 +2560,7 @@ pub struct Showing {
     pub artist: String,
     pub album: String,
     pub duration: u32,
-    pub elapsed: u32,
+    pub elapsed: f32,
     pub from_queue: bool,
     pub live: bool,
     pub cover_id: Option<String>,
@@ -2398,7 +2573,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             artist: "This PC".into(),
             album: "Windows default output".into(),
             duration: 0,
-            elapsed: 0,
+            elapsed: 0.0,
             from_queue: false,
             live: true,
             cover_id: None,
@@ -2415,7 +2590,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             artist: track.artist.clone(),
             album: track.album.clone(),
             duration,
-            elapsed: s.seek_preview.unwrap_or(s.playback.position),
+            elapsed: elapsed_precise(s),
             from_queue: true,
             live: false,
             cover_id: track.cover_id.clone(),
@@ -2428,7 +2603,7 @@ pub fn now_showing(s: &State) -> Option<Showing> {
             artist: s.playback.artist.clone(),
             album: s.playback.album.clone(),
             duration,
-            elapsed: s.seek_preview.unwrap_or(s.playback.position),
+            elapsed: elapsed_precise(s),
             from_queue: false,
             live: false,
             cover_id: None,
@@ -3010,6 +3185,24 @@ mod tests {
     }
 
     #[test]
+    fn queue_current_matches_rewritten_metadata_without_a_parsed_track_id() {
+        let queue = vec![track(7), track(8), track(9)];
+        let mut playback = active_playback(8, 2, TransportKind::SonosQueue);
+        playback.rustonos_track_id = None;
+        playback.title = "Track 8".into();
+        playback.artist = "Artist".into();
+        playback.album = "Album".into();
+        assert_eq!(queue_current_index(&queue, &playback), QueueCurrent::Found(1));
+
+        playback.track_no = 0;
+        assert_eq!(queue_current_index(&queue, &playback), QueueCurrent::Found(1));
+
+        // A matching title is not enough if the artist contradicts the queue entry.
+        playback.artist = "Someone else".into();
+        assert_eq!(queue_current_index(&queue, &playback), QueueCurrent::Pending);
+    }
+
+    #[test]
     fn normal_next_is_not_an_external_playback_change() {
         let queue = vec![track(7), track(8), track(7)];
         let previous = active_playback(7, 1, TransportKind::SonosQueue);
@@ -3021,6 +3214,27 @@ mod tests {
 
         let external = active_playback(99, 2, TransportKind::SonosQueue);
         assert!(playback_changed_externally(&queue, &previous, Some(7), &external));
+    }
+
+    #[test]
+    fn transitional_track_number_mismatch_is_not_an_external_change() {
+        let queue = vec![track(7), track(8)];
+        let previous = active_playback(7, 1, TransportKind::SonosQueue);
+
+        // Track number advanced before the metadata did.
+        let mut stale_metadata = active_playback(7, 2, TransportKind::SonosQueue);
+        stale_metadata.title = "Track 7".into();
+        stale_metadata.artist = "Artist".into();
+        stale_metadata.album = "Album".into();
+        assert!(!playback_changed_externally(&queue, &previous, Some(7), &stale_metadata));
+
+        // Metadata survived while the URL id was rewritten to an unknown value.
+        let mut rewritten = active_playback(999, 2, TransportKind::SonosQueue);
+        rewritten.title = "Track 8".into();
+        rewritten.artist = "Artist".into();
+        rewritten.album = "Album".into();
+        assert!(!playback_changed_externally(&queue, &previous, Some(7), &rewritten));
+        assert_eq!(queue_current_index(&queue, &rewritten), QueueCurrent::Found(1));
     }
 
     #[test]

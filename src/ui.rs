@@ -1360,7 +1360,7 @@ fn now_playing(s: &State, p: &Palette) -> El {
 fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
     let playing = s.playback.is_playing();
     let duration = showing.duration;
-    let elapsed = showing.elapsed.min(duration.max(0));
+    let elapsed = showing.elapsed.clamp(0.0, duration as f32);
 
     let meta = col()
         .gap(3.0)
@@ -1603,9 +1603,9 @@ fn artwork(s: &State, showing: &Showing, p: &Palette) -> El {
         )
 }
 
-fn progress_block(_s: &State, duration: u32, elapsed: u32, p: &Palette) -> El {
+fn progress_block(_s: &State, duration: u32, elapsed: f32, p: &Palette) -> El {
     let frac = if duration > 0 {
-        (elapsed as f32 / duration as f32).clamp(0.0, 1.0)
+        (elapsed / duration as f32).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -1641,10 +1641,9 @@ fn progress_block(_s: &State, duration: u32, elapsed: u32, p: &Palette) -> El {
                 return;
             }
             let frac = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-            s.seek_preview = Some((frac * duration as f32) as u32);
-            s.playback.position = s.seek_preview.unwrap_or(0);
+            let target = (frac * duration as f32) as u32;
+            app::preview_seek(s, target);
             if d.phase == rune::Phase::Up {
-                let target = s.seek_preview.unwrap_or(0);
                 app::seek_to(s, target);
             }
         })
@@ -1666,7 +1665,11 @@ fn progress_block(_s: &State, duration: u32, elapsed: u32, p: &Palette) -> El {
         row()
             .w_full()
             .justify_between()
-            .child(text(clock(elapsed)).font(MONO).color(p.muted))
+            .child(
+                text(clock(elapsed.floor().max(0.0) as u32))
+                    .font(MONO)
+                    .color(p.muted),
+            )
             .child(
                 text(if duration > 0 {
                     clock(duration)
