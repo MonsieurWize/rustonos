@@ -89,7 +89,6 @@ pub enum Tab {
     #[default]
     NowPlaying,
     Library,
-    Queue,
     Logs,
 }
 

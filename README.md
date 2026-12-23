@@ -5,7 +5,6 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
 
 ![Now playing](docs/screenshots/now.png)
 ![Library](docs/screenshots/library.png)
-![Queue](docs/screenshots/queue.png)
 
 ## What it does
 
@@ -81,15 +80,17 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
    `http://192.168.1.10:4533`), username and password, then **Connect**. Rustonos reads all songs
    and album art and adds them to the library next to local tracks; **Sync** refreshes them, and
    **Lire aléatoire** asks Navidrome for random songs even if you did not sync the whole library.
-5. **Now playing** shows album art (or artwork derived from the track), the seek bar, transport
-   buttons and volume. **Queue** shows the real Sonos queue Rustonos started, including one-track
-   playback and random selections. Clicking a queued row moves that track to the top and plays it;
-   if the row is already current, Rustonos only seeks and plays it without reordering. **Clear
-   queue** stops the speaker and empties the queue. After a restart, Rustonos restores only the
-   last track and its cover once the speaker status and library/Navidrome sync are available. The
-   restored track is playback metadata, not a complete editable queue. The first Play rebuilds a
-   real one-track Sonos queue and starts that track from the beginning; the full queue and
-   playback position are not restored.
+5. **Now playing** shows the current track on a spinning CD (artwork or artwork derived from the
+   track) with a grain-gradient overlay, the seek bar, transport buttons and volume. While playing,
+   the Play button pulses with an **ON LIVE** badge. The real Sonos queue Rustonos started, including
+   one-track playback and random selections, sits below the player: scrolling collapses the player
+   into a compact sticky bar at the top and reveals the queue underneath. Clicking a queued row
+   moves that track to the top and plays it; if the row is already current, Rustonos only seeks and
+   plays it without reordering. **Clear queue** stops the speaker and empties the queue. After a
+   restart, Rustonos restores only the last track and its cover once the speaker status and
+   library/Navidrome sync are available. The restored track is playback metadata, not a complete
+   editable queue. The first Play rebuilds a real one-track Sonos queue and starts that track from
+   the beginning; the full queue and playback position are not restored.
 6. **To play the PC's own sound on Sonos** (Windows), tick the checkbox at the bottom of the
    sidebar. Everything playing on the PC's default output device now streams to the selected
    speaker; untick it to stop, or start a library track to return to normal playback. Switching
@@ -99,7 +100,7 @@ Shortcuts:
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` / `Ctrl+4` | Now playing / Library / Queue / Logs |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Now playing / Library / Logs |
 | `Space` | Play or pause (when a text field is not focused) |
 | `Left` / `Right` on the seek bar | Seek back / forward 5 seconds |
 | `Left` / `Right` on the volume slider | Volume down / up 5% |
@@ -174,8 +175,8 @@ cargo run -- --snap now.png --scene now --size 1180x760
 cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 ```
 
-Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `library-menu`, `navidrome`, `queue`,
-`empty`, `library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`.
+Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `library-menu`, `navidrome`, `empty`,
+`library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`.
 They use fixture data and do not touch the network.
 
 Source layout:

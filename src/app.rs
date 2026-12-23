@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::task;
-use rune::{AppHandle, FileDialogOptions, Image, ImageCache, Latest, PointerPress, TextEdit, Tx, Waker};
+use rune::{AppHandle, FileDialogOptions, Image, ImageCache, Latest, Live, PointerPress, TextEdit, Tx, Waker};
 
 use crate::desktop;
 use crate::library;
@@ -271,6 +271,13 @@ pub struct State {
     pub frame: f64,
     pub toast: Option<(String, f64)>,
     pub drop_hover: bool,
+    /// Now Playing's scroll-driven collapsing player, updated without view rebuilds.
+    pub now_hero_scale: Live<f32>,
+    pub now_hero_opacity: Live<f32>,
+    pub now_bar_opacity: Live<f32>,
+    pub now_bar_offset: Live<[f32; 2]>,
+    pub now_queue_pad: Live<f32>,
+    pub now_scroll_tail: Live<f32>,
     /// Headless snapshot fixtures: poll stops talking to real devices.
     pub demo: bool,
 }
@@ -349,6 +356,12 @@ impl State {
             frame: 0.0,
             toast: None,
             drop_hover: false,
+            now_hero_scale: Live::new(1.0),
+            now_hero_opacity: Live::new(1.0),
+            now_bar_opacity: Live::new(0.0),
+            now_bar_offset: Live::new([0.0, -crate::ui::NOW_BAR_H]),
+            now_queue_pad: Live::new(0.0),
+            now_scroll_tail: Live::new(0.0),
             demo: false,
         };
         state.rebuild_visible();
@@ -520,6 +533,9 @@ pub fn setup(s: &mut State, waker: Waker) {
     logging::push("Rustonos started");
     if let Some(path) = logging::file_path() {
         logging::push(format!("Log file: {}", path.display()));
+    }
+    if let Some(err) = &s.server_error {
+        logging::push(format!("Media server: {}", short_error(err)));
     }
     load_prefs(s);
     s.refresh_network();
@@ -2768,7 +2784,6 @@ impl State {
                 self.nav_user.text = "alice".into();
                 self.nav_password.text = "secret".into();
             }
-            "queue" => self.tab = Tab::Queue,
             "desktop" => {
                 self.tab = Tab::NowPlaying;
                 self.desktop_enabled = true;
@@ -2891,11 +2906,6 @@ pub fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('3') {
-        s.tab = Tab::Queue;
-        tx.instant();
-        return true;
-    }
-    if ev.is_command('4') {
         s.tab = Tab::Logs;
         tx.instant();
         return true;

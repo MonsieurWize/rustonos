@@ -208,10 +208,6 @@ impl MediaServer {
         )
     }
 
-    pub fn base_url(&self) -> String {
-        format!("http://{}:{}", self.current_ip(), self.port)
-    }
-
     /// Live desktop-audio buffer served at `/stream.wav`.
     pub fn stream(&self) -> Arc<AudioStream> {
         Arc::clone(&self.stream)
@@ -811,7 +807,6 @@ mod http_tests {
             server.url_for(&track),
             format!("http://192.168.68.66:{}/media/4242.mp3", server.port)
         );
-        assert_eq!(server.base_url(), format!("http://192.168.68.66:{}", server.port));
         assert_eq!(
             server.stream_url(),
             format!("http://192.168.68.66:{}/stream.wav", server.stream_port)

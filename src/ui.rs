@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 
 use rune::{
-    Align, ChromeInsets, Color, Cursor, Cx, El, GridTrack, GrowthSpec, Key, LineCap, ScrollSpec,
-    Shape, SurfaceFit, TextStyle, Tx, col, el, oklch, oklcha, row, text, text_input,
+    Align, ChromeInsets, Color, Cursor, Cx, El, ElementShader, GridTrack, GrowthSpec, Key, LineCap,
+    LoopSpec, ScrollPos, ScrollSpec, Shape, SurfaceFit, TextStyle, Tx, col, el, oklch, oklcha, row,
+    text, text_input,
 };
 
 use rune_kit::{Kit, MenuItem, PaletteSeed, ScrollBar, ScrollBarStyle, context_menu};
@@ -15,6 +16,12 @@ use crate::model::{Tab, Track, TransportKind, clock, hash_str};
 
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
 pub const TITLEBAR_H: f32 = 34.0;
+
+/// Height of the compact, sticky Now Playing bar that takes over as the hero scrolls away.
+pub const NOW_BAR_H: f32 = 76.0;
+
+/// Height of the full Now Playing hero block; scrolling this far collapses it into the bar.
+const NOW_HERO_H: f32 = 384.0;
 
 /// The app icon (transparent corners), shared by the sidebar brand and the OS window/taskbar icon.
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/rustonos-icon.png");
@@ -651,8 +658,6 @@ fn sidebar(s: &State, p: &Palette, insets: ChromeInsets) -> El {
         }
     }
 
-    let card = source_card(s, p);
-
     col()
         .key("sidebar")
         .w(240.0)
@@ -678,7 +683,6 @@ fn sidebar(s: &State, p: &Palette, insets: ChromeInsets) -> El {
                 .w_full()
                 .padding(14.0)
                 .gap(8.0)
-                .child(card)
                 .child(desktop_toggle(s, p))
                 .child(settings_button(p)),
         )
@@ -1086,48 +1090,6 @@ fn logo(s: &State, p: &Palette) -> El {
         .child(el().w(3.0).h(11.0).radius(1.5).fill(p.on_accent))
 }
 
-fn source_card(s: &State, p: &Palette) -> El {
-    let (ok, value, caption) = match (&s.server, &s.server_error) {
-        (Some(server), _) => (
-            true,
-            format!("{}:{}", server.base_url().trim_start_matches("http://"), ""),
-            "Sonos streams audio from this PC while Rustonos is open.",
-        ),
-        (None, Some(err)) => (
-            false,
-            format!("Server error: {}", app::short_error(err)),
-            "Sonos cannot reach your music without this server.",
-        ),
-        (None, None) => (
-            false,
-            "Starting…".to_string(),
-            "Sonos streams the files from this PC.",
-        ),
-    };
-    let value = value.trim_end_matches(':').to_string();
-    col()
-        .w_full()
-        .gap(6.0)
-        .padding(12.0)
-        .radius(12.0)
-        .fill(p.surface)
-        .border(1.0, p.hairline)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(if ok { p.accent } else { p.danger }),
-                )
-                .child(text("SERVING FROM THIS PC").font(OVERLINE).color(p.faint)),
-        )
-        .child(text(value).font(MONO).color(p.text).truncate())
-        .child(text(caption).font(SMALL).color(p.muted).wrap())
-}
-
 // ---------------------------------------------------------------------------
 // Main stage
 // ---------------------------------------------------------------------------
@@ -1155,7 +1117,6 @@ fn main(s: &State, cx: &mut Cx<State>, p: &Palette, insets: ChromeInsets) -> El 
         .child(match s.tab {
             Tab::NowPlaying => now_playing(s, p),
             Tab::Library => library(s, p),
-            Tab::Queue => queue(s, p),
             Tab::Logs => logs(s, p),
         });
     if let Some((message, _)) = &s.toast {
@@ -1221,7 +1182,6 @@ fn tabs(s: &State, p: &Palette) -> El {
     let entries = [
         (Tab::NowPlaying, "Now playing", "tab-now"),
         (Tab::Library, "Library", "tab-library"),
-        (Tab::Queue, "Queue", "tab-queue"),
         (Tab::Logs, "Logs", "tab-logs"),
     ];
     let mut bar = row()
@@ -1357,11 +1317,123 @@ fn now_playing(s: &State, p: &Palette) -> El {
     }
 }
 
+/// Film-grain gradient laid over the CD artwork by a per-element WGSL shader.
+const CD_FILTER_WGSL: &str = r#"
+fn cd_hash(p: vec2<f32>) -> f32 {
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let c = rune_sample_srgb(in.uv);
+    if (c.a <= 0.0001) {
+        return vec4<f32>(0.0);
+    }
+    let uv = in.uv;
+    let sweep = clamp(dot(uv - vec2<f32>(0.5), vec2<f32>(0.7071, 0.7071)) + 0.5, 0.0, 1.0);
+    let warm = vec3<f32>(1.0, 0.80, 0.52);
+    let cool = vec3<f32>(0.28, 0.18, 0.52);
+    let tint = mix(cool, warm, sweep);
+    let sheen = clamp(1.0 - distance(uv, vec2<f32>(0.30, 0.24)) * 1.35, 0.0, 1.0);
+    let grain_scale = max(u_rune.scale * 1.2, 1.0);
+    let tick = floor(u_rune.time * 16.0);
+    let n = cd_hash(floor(in.pos.xy / grain_scale) + vec2<f32>(tick * 11.0, tick * 5.0));
+    let grain = (n - 0.5) * 0.16;
+    let rgb = c.rgb + tint * (0.07 + sheen * 0.16) + vec3<f32>(grain);
+    let vignette = 1.0 - smoothstep(0.34, 0.72, distance(uv, vec2<f32>(0.5))) * 0.22;
+    return rune_from_srgb(vec4<f32>(clamp(rgb * vignette, vec3<f32>(0.0), vec3<f32>(1.0)), c.a));
+}
+"#;
+
 fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
     let playing = s.playback.is_playing();
     let duration = showing.duration;
     let elapsed = showing.elapsed.clamp(0.0, duration as f32);
 
+    let hero = now_hero(s, showing, playing, duration, elapsed, p);
+    let compact = now_compact_bar(s, showing, playing, duration, elapsed, p);
+    let queue = now_queue_section(s, p);
+
+    let hero_scale = s.now_hero_scale.clone();
+    let hero_opacity = s.now_hero_opacity.clone();
+    let bar_opacity = s.now_bar_opacity.clone();
+    let bar_offset = s.now_bar_offset.clone();
+    let queue_pad = s.now_queue_pad.clone();
+    let scroll_tail = s.now_scroll_tail.clone();
+    let queue_h = queue_section_height(s);
+
+    let scroller = col()
+        .key("now-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            let t = (pos.offset[1] / NOW_HERO_H).clamp(0.0, 1.0);
+            let eased = t * t * (3.0 - 2.0 * t);
+            hero_scale.set(1.0 - 0.14 * eased);
+            hero_opacity.set((1.0 - (t - 0.45).max(0.0) / 0.55).clamp(0.0, 1.0));
+            let bar_t = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
+            let bar_e = bar_t * bar_t * (3.0 - 2.0 * bar_t);
+            bar_opacity.set(bar_e);
+            bar_offset.set([0.0, -NOW_BAR_H * (1.0 - bar_e)]);
+            queue_pad.set(NOW_BAR_H * eased);
+            scroll_tail.set((pos.viewport[1] - queue_h - NOW_BAR_H).max(0.0));
+        })
+        .child(
+            col()
+                .w_full()
+                .child(hero)
+                .child(
+                    el().key("now-queue-pad")
+                        .w_full()
+                        .h(0.0)
+                        .live_height(&s.now_queue_pad),
+                )
+                .child(queue)
+                .child(
+                    el().key("now-scroll-tail")
+                        .w_full()
+                        .h(0.0)
+                        .live_height(&s.now_scroll_tail),
+                ),
+        )
+        .scroll_bar_styled(
+            ScrollBarStyle::native(p.faint, p.muted)
+                .inside()
+                .always_visible(),
+        );
+
+    col()
+        .key("now-stage")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .clip_y()
+        .child(scroller)
+        .child(
+            compact
+                .pin(Some(0.0), Some(0.0), Some(14.0), None)
+                .h(NOW_BAR_H)
+                .live_opacity(&s.now_bar_opacity)
+                .live_offset(&s.now_bar_offset),
+        )
+}
+
+fn now_hero(
+    s: &State,
+    showing: &Showing,
+    playing: bool,
+    duration: u32,
+    elapsed: f32,
+    p: &Palette,
+) -> El {
     let meta = col()
         .gap(3.0)
         .child(
@@ -1405,110 +1477,356 @@ fn now_screen(s: &State, showing: &Showing, p: &Palette) -> El {
 
     let controls = col()
         .gap(14.0)
-        .pt(20.0)
+        .pt(16.0)
         .child(progress_block(s, duration, elapsed, p))
         .child(transport_row(s, playing, showing.live, p))
         .child(volume_row(s, p));
+
+    let mut info = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(0.0)
+        .child(meta);
+    if let Some(note) = source_note(s, showing, p) {
+        info = info.child(note);
+    }
+    info = info.child(controls);
+
+    col()
+        .key("now-hero")
+        .w_full()
+        .h(NOW_HERO_H)
+        .justify_center()
+        .px(36.0)
+        .pt(16.0)
+        .pb(16.0)
+        .origin(0.5, 0.0)
+        .live_scale(&s.now_hero_scale)
+        .live_opacity(&s.now_hero_opacity)
+        .child(
+            row()
+                .w_full()
+                .gap(40.0)
+                .items_center()
+                .child(cd_artwork(s, showing, p, 256.0, playing, "artwork"))
+                .child(info),
+        )
+}
+
+fn now_compact_bar(
+    s: &State,
+    showing: &Showing,
+    playing: bool,
+    duration: u32,
+    elapsed: f32,
+    p: &Palette,
+) -> El {
+    let prev = round_button("compact-prev", Icon::Prev, 34.0, false, p).label("Previous track");
+    let prev = if showing.live {
+        prev.disabled(true).opacity(0.35)
+    } else {
+        prev.on_press(|s: &mut State| app::previous_track(s))
+    };
+    let next = round_button("compact-next", Icon::Next, 34.0, false, p).label("Next track");
+    let next = if showing.live {
+        next.disabled(true).opacity(0.35)
+    } else {
+        next.on_press(|s: &mut State| app::next_track(s))
+    };
 
     let info = col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .gap(0.0)
-        .child(meta)
-        .child(controls);
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .items_center()
+                .child(if playing {
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(p.accent)
+                        .looping(LoopSpec::opacity(1.4, 0.0, 0.3, 1.0))
+                } else {
+                    el().w(0.0)
+                })
+                .child(
+                    text(showing.title.clone())
+                        .font(H3)
+                        .color(p.text)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        )
+        .child(
+            text(if showing.artist.is_empty() {
+                "Unknown artist".to_string()
+            } else {
+                showing.artist.clone()
+            })
+            .font(TINY)
+            .color(p.muted)
+            .truncate(),
+        )
+        .child(mini_progress(duration, elapsed, p));
 
-    let source = if showing.live {
+    col()
+        .key("now-compact")
+        .w_full()
+        .fill(p.bg)
+        .gap(0.0)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .px(28.0)
+                .pr(14.0)
+                .gap(14.0)
+                .items_center()
+                .child(cd_artwork(s, showing, p, 44.0, playing, "compact-artwork"))
+                .child(info)
+                .child(prev)
+                .child(play_pause_button("compact-play-pause", playing, 40.0, p))
+                .child(next),
+        )
+        .child(el().w_full().h(1.0).fill(p.hairline))
+}
+
+fn mini_progress(duration: u32, elapsed: f32, p: &Palette) -> El {
+    let frac = if duration > 0 {
+        (elapsed / duration as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lead = frac * 2.0;
+    let trail = (1.0 - frac).max(0.0) * 2.0;
+    el().w_full()
+        .h(4.0)
+        .grid_columns(&[GridTrack::new(0.0, lead), GridTrack::new(0.0, trail)])
+        .child(
+            el().grid_place(0, 2, 0, 1)
+                .h(4.0)
+                .radius(2.0)
+                .fill(p.surface_2),
+        )
+        .child(
+            el().grid_place(0, 1, 0, 1)
+                .h(4.0)
+                .radius(2.0)
+                .fill(if duration > 0 { p.accent } else { p.surface_2 }),
+        )
+}
+
+fn source_note(s: &State, showing: &Showing, p: &Palette) -> Option<El> {
+    if showing.live {
         let room = s
             .active_speaker()
             .map(|sp| sp.room.clone())
             .unwrap_or_else(|| "Sonos".to_string());
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(text("LIVE FROM THIS PC").font(OVERLINE).color(p.accent))
-            .child(
-                text(format!(
-                    "All Windows sound is streaming to {room}. Uncheck PC audio in the sidebar to stop."
-                ))
-                .font(SMALL)
-                .color(p.muted)
-                .truncate(),
-            )
-    } else if showing.from_queue {
-        if !s.queue.is_empty() && s.playback.transport == TransportKind::SonosQueue {
-            queue_strip(s, p)
-        } else if app::is_restored_track(s) {
+        Some(
             row()
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(text("RESTORED TRACK").font(OVERLINE).color(p.accent))
+                .pt(10.0)
+                .child(text("LIVE FROM THIS PC").font(OVERLINE).color(p.accent))
                 .child(
-                    text("Press Play to rebuild this track in a Sonos queue from the beginning.")
-                        .font(SMALL)
-                        .color(p.muted)
-                        .truncate(),
-                )
-        } else {
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(text("DIRECT PLAYBACK").font(OVERLINE).color(p.faint))
-                .child(
-                    text("Started outside a Rustonos queue. Queue actions are unavailable.")
-                        .font(SMALL)
-                        .color(p.muted)
-                        .truncate(),
-                )
-        }
-    } else {
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(text("SOURCE").font(OVERLINE).color(p.faint))
-            .child(
-                text("Started from another Sonos app. Transport and volume still work here.")
+                    text(format!(
+                        "All Windows sound is streaming to {room}. Uncheck PC audio in the sidebar to stop."
+                    ))
                     .font(SMALL)
                     .color(p.muted)
                     .truncate(),
+                ),
+        )
+    } else if showing.from_queue {
+        if !s.queue.is_empty() && s.playback.transport == TransportKind::SonosQueue {
+            None
+        } else if app::is_restored_track(s) {
+            Some(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .pt(10.0)
+                    .child(text("RESTORED TRACK").font(OVERLINE).color(p.accent))
+                    .child(
+                        text("Press Play to rebuild this track in a Sonos queue from the beginning.")
+                            .font(SMALL)
+                            .color(p.muted)
+                            .truncate(),
+                    ),
+            )
+        } else {
+            Some(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .pt(10.0)
+                    .child(text("DIRECT PLAYBACK").font(OVERLINE).color(p.faint))
+                    .child(
+                        text("Started outside a Rustonos queue. Queue actions are unavailable.")
+                            .font(SMALL)
+                            .color(p.muted)
+                            .truncate(),
+                    ),
+            )
+        }
+    } else {
+        Some(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .pt(10.0)
+                .child(text("SOURCE").font(OVERLINE).color(p.faint))
+                .child(
+                    text("Started from another Sonos app. Transport and volume still work here.")
+                        .font(SMALL)
+                        .color(p.muted)
+                        .truncate(),
+                ),
+        )
+    }
+}
+
+/// Approximate height of the queue section, used to size the scroll tail so the hero can always
+/// collapse into the sticky bar even when the queue is shorter than the viewport.
+fn queue_section_height(s: &State) -> f32 {
+    let header = 68.0;
+    let total = s.queue.len();
+    if total == 0 {
+        header + 206.0
+    } else {
+        let rows = total as f32 * 56.0 + total.saturating_sub(1) as f32 * 2.0;
+        header + 30.0 + 1.0 + 6.0 + rows + 36.0
+    }
+}
+
+fn now_queue_section(s: &State, p: &Palette) -> El {
+    let total = s.queue.len();
+    let summary = match s.current {
+        Some(i) if i < total => format!(
+            "Playing track {} of {total} · Click a row to move it to the top",
+            i + 1
+        ),
+        _ if total == 0 => "Nothing queued".to_string(),
+        _ => format!(
+            "{total} {} · Click a row to move it to the top",
+            if total == 1 { "track" } else { "tracks" }
+        ),
+    };
+    let header = row()
+        .w_full()
+        .px(32.0)
+        .pt(12.0)
+        .pb(10.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Queue").font(H2).color(p.text))
+                .child(text(summary).font(META).color(p.muted).truncate()),
+        )
+        .child(
+            secondary_button("clear-queue", "Clear queue", p)
+                .on_press(|s: &mut State| app::clear_queue(s)),
+        );
+
+    let body = if total == 0 {
+        queue_empty_inline(p)
+    } else {
+        let palette = *p;
+        col()
+            .w_full()
+            .child(list_head(&["#", "", "TITLE", "ALBUM", "TIME", ""], p))
+            .child(el().h(1.0).w_full().fill(p.hairline))
+            .child(
+                col()
+                    .w_full()
+                    .px(16.0)
+                    .pt(6.0)
+                    .pb(36.0)
+                    .gap(2.0)
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        total,
+                        56.0,
+                        |s: &State, i| {
+                            format!(
+                                "q-{}-{}",
+                                i,
+                                s.queue.get(i).map(|t| t.id).unwrap_or_default()
+                            )
+                            .into()
+                        },
+                        move |s: &State, i| queue_row(s, &palette, i),
+                    )
+                    .on_visible_rows(|s: &mut State, range| {
+                        app::request_queue_covers(s, range);
+                        false
+                    }),
             )
     };
 
     col()
-        .key("now-playing")
+        .key("now-queue")
         .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
+        .child(header)
+        .child(body)
+}
+
+fn queue_empty_inline(p: &Palette) -> El {
+    col()
+        .w_full()
+        .px(36.0)
+        .pt(18.0)
+        .pb(36.0)
+        .center()
+        .gap(8.0)
         .child(
-            col()
-                .w_full()
-                .min_h_frac(1.0)
-                .justify_center()
-                .px(36.0)
-                .pt(24.0)
-                .pb(24.0)
-                .gap(30.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(40.0)
-                        .items_center()
-                        .child(artwork(s, showing, p))
-                        .child(info),
-                )
-                .child(source),
+            el().size(48.0, 48.0)
+                .radius(16.0)
+                .center()
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .child(icon(Icon::Queue, 20.0, p.muted)),
+        )
+        .child(text("The queue is empty").font(H3).color(p.text))
+        .child(
+            text("Play any track from the library to start a Sonos queue. Right-click library tracks to add them, and click a queued row to move it to the top and play it.")
+                .font(SMALL)
+                .color(p.muted)
+                .align(Align::Center)
+                .wrap()
+                .max_w(420.0),
+        )
+        .child(
+            primary_button("queue-library", "Open library", Some(Icon::Music), p)
+                .on_press(|s: &mut State| s.tab = Tab::Library),
         )
 }
 
-fn artwork(s: &State, showing: &Showing, p: &Palette) -> El {
+fn cd_artwork(
+    s: &State,
+    showing: &Showing,
+    p: &Palette,
+    size: f32,
+    playing: bool,
+    key: &str,
+) -> El {
     let seed = hash_str(&format!(
         "{}|{}|{}",
         showing.album, showing.artist, showing.title
@@ -1523,75 +1841,56 @@ fn artwork(s: &State, showing: &Showing, p: &Palette) -> El {
         .find(|c| c.is_alphanumeric())
         .and_then(|c| c.to_uppercase().next())
         .unwrap_or('R');
-    let _ = p;
+    let radius = size / 2.0;
+    let hub = (size * 0.21).max(12.0);
+    let hole = (size * 0.07).max(4.0);
 
-    if let Some(image) = showing
+    let art = if let Some(image) = showing
         .cover_id
         .as_deref()
         .and_then(|id| s.covers.get(id))
     {
-        return el().key("artwork")
-            .size(284.0, 284.0)
-            .radius(24.0)
+        el().absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radius(radius)
+            .pixels_fit(image.pixels(), SurfaceFit::Fill)
+    } else {
+        el().absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radius(radius)
             .gradient(top, bottom)
-            .shadow(20.0, 38.0, p.shadow)
+            .center()
             .child(
-                el().absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .radius(24.0)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fill),
+                text(letter.to_string())
+                    .font(TextStyle::new((size * 0.18).max(11.0), 650.0).tracking(-0.5))
+                    .color(Color::WHITE.alpha(0.94)),
             )
-            .child(
-                el().absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .radius(24.0)
-                    .border(1.0, Color::WHITE.alpha(0.14)),
-            );
-    }
+    };
 
-    let label = col()
-        .size(108.0, 108.0)
-        .radius(54.0)
-        .center()
-        .fill(Color::WHITE.alpha(0.17))
-        .border(1.0, Color::WHITE.alpha(0.28))
-        .child(
-            text(letter.to_string())
-                .font(TextStyle::new(44.0, 650.0).tracking(-0.5))
-                .color(Color::WHITE.alpha(0.94)),
-        );
-
-    let disc = col()
-        .size(240.0, 240.0)
-        .radius(120.0)
-        .center()
-        .border(1.0, Color::WHITE.alpha(0.18))
-        .child(label);
-
-    el().key("artwork")
-        .size(284.0, 284.0)
-        .radius(24.0)
-        .gradient(top, bottom)
-        .shadow(20.0, 38.0, p.shadow)
+    let disc = el()
+        .size(size, size)
+        .radius(radius)
+        .fill(p.surface_2)
+        .clip_rounded(radius)
+        .shadow((size * 0.07).max(4.0), (size * 0.14).max(10.0), p.shadow)
+        .child(art)
         .child(
             el().absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .radius(24.0)
+                .radius(radius)
                 .radial_gradient(
-                    [0.24, 0.14],
-                    250.0,
-                    &[(0.0, Color::WHITE.alpha(0.25)), (1.0, Color::TRANSPARENT)],
+                    [0.32, 0.25],
+                    radius,
+                    &[
+                        (0.0, Color::WHITE.alpha(0.22)),
+                        (0.35, Color::TRANSPARENT),
+                        (0.82, Color::TRANSPARENT),
+                        (1.0, Color::BLACK.alpha(0.26)),
+                    ],
                 ),
-        )
-        .child(
-            el().absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .radius(24.0)
-                .border(1.0, Color::WHITE.alpha(0.14)),
         )
         .child(
             col()
@@ -1599,8 +1898,33 @@ fn artwork(s: &State, showing: &Showing, p: &Palette) -> El {
                 .w_full()
                 .h_full()
                 .center()
-                .child(disc),
+                .child(
+                    el().size(hub, hub)
+                        .radius(hub / 2.0)
+                        .fill(Color::BLACK.alpha(0.22))
+                        .border((size * 0.012).max(1.0), Color::WHITE.alpha(0.35))
+                        .center()
+                        .child(
+                            el().size(hole, hole)
+                                .radius(hole / 2.0)
+                                .fill(p.bg),
+                        ),
+                ),
         )
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(radius)
+                .border((size * 0.008).max(1.0), Color::WHITE.alpha(0.16)),
+        )
+        .shader(ElementShader::new(CD_FILTER_WGSL).clock(playing));
+
+    el().key(key)
+        .size(size, size)
+        .looping(LoopSpec::rotation(16.0))
+        .time_scale(if playing { 1.0 } else { 0.0 })
+        .child(disc)
 }
 
 fn progress_block(_s: &State, duration: u32, elapsed: f32, p: &Palette) -> El {
@@ -1706,36 +2030,78 @@ fn transport_row(s: &State, playing: bool, live: bool, p: &Palette) -> El {
         .font(MONO)
         .color(p.faint)
     };
-    row()
+    let mut row_el = row()
         .w_full()
         .gap(14.0)
         .items_center()
         .child(prev)
+        .child(play_pause_button("play-pause", playing, 56.0, p))
+        .child(next);
+    if playing {
+        row_el = row_el.child(on_live_badge(p));
+    }
+    row_el.child(el().grow(1.0)).child(position)
+}
+
+fn play_pause_button(key: &str, playing: bool, size: f32, p: &Palette) -> El {
+    let button = el()
+        .key(key)
+        .role("button")
+        .label(if playing { "Pause" } else { "Play" })
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(p.accent)
+        .hover_fill(p.accent_hover)
+        .press_fill(p.accent_hover)
+        .hover_scale(1.03)
+        .press_scale(0.96)
+        .shadow(4.0, 14.0, p.shadow)
+        .on_press(|s: &mut State| app::toggle_play(s))
+        .child(icon(
+            if playing { Icon::Pause } else { Icon::Play },
+            size * 0.39,
+            p.on_accent,
+        ));
+
+    let mut wrap = el().key(format!("{key}-wrap")).size(size, size);
+    if playing {
+        for delay in [0.0_f64, 1.0] {
+            let ring = el()
+                .size(size, size)
+                .radius(size / 2.0)
+                .border((size * 0.035).max(1.5), p.accent.alpha(0.55))
+                .looping(LoopSpec::scale(2.0, delay, 0.96, 1.42));
+            wrap = wrap.child(
+                el().absolute(0.0, 0.0)
+                    .size(size, size)
+                    .looping(LoopSpec::opacity(2.0, delay, 0.0, 0.65))
+                    .child(ring),
+            );
+        }
+    }
+    wrap.child(button)
+}
+
+fn on_live_badge(p: &Palette) -> El {
+    row()
+        .key("on-live")
+        .h(24.0)
+        .px(9.0)
+        .gap(6.0)
+        .items_center()
+        .radius(12.0)
+        .fill(p.accent_soft)
+        .border(1.0, p.accent.alpha(0.35))
         .child(
-            el().key("play-pause")
-                .role("button")
-                .label(if playing { "Pause" } else { "Play" })
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .size(56.0, 56.0)
-                .radius(28.0)
-                .center()
+            el().size(6.0, 6.0)
+                .radius(3.0)
                 .fill(p.accent)
-                .hover_fill(p.accent_hover)
-                .press_fill(p.accent_hover)
-                .hover_scale(1.03)
-                .press_scale(0.96)
-                .shadow(4.0, 14.0, p.shadow)
-                .on_press(|s: &mut State| app::toggle_play(s))
-                .child(icon(
-                    if playing { Icon::Pause } else { Icon::Play },
-                    22.0,
-                    p.on_accent,
-                )),
+                .looping(LoopSpec::opacity(1.3, 0.0, 0.3, 1.0)),
         )
-        .child(next)
-        .child(el().grow(1.0))
-        .child(position)
+        .child(text("ON LIVE").font(OVERLINE).color(p.accent))
 }
 
 fn round_button(key: &str, kind: Icon, size: f32, accent: bool, p: &Palette) -> El {
@@ -1832,35 +2198,6 @@ fn volume_row(s: &State, p: &Palette) -> El {
                 .color(p.muted)
                 .w(38.0)
                 .align(Align::End),
-        )
-}
-
-fn queue_strip(s: &State, p: &Palette) -> El {
-    let total = s.queue.len();
-    let current = s.current.map(|i| i + 1).unwrap_or(0);
-    row()
-        .w_full()
-        .items_center()
-        .gap(12.0)
-        .pt(4.0)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text("PLAYING FROM QUEUE").font(OVERLINE).color(p.faint))
-                .child(
-                    text(format!("Track {current} of {total}"))
-                        .font(META)
-                        .color(p.muted)
-                        .truncate(),
-                ),
-        )
-        .child(
-            secondary_button("open-queue", "Open queue", p)
-                .h(34.0)
-                .on_press(|s: &mut State| s.tab = Tab::Queue),
         )
 }
 
@@ -2348,109 +2685,8 @@ fn tiny_art(s: &State, track: &Track, p: &Palette) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Queue
+// Queue rows
 // ---------------------------------------------------------------------------
-
-fn queue(s: &State, p: &Palette) -> El {
-    let total = s.queue.len();
-    let summary = match s.current {
-        Some(i) if i < total => format!(
-            "Playing track {} of {total} · Click a row to move it to the top",
-            i + 1
-        ),
-        _ if total == 0 => "Nothing queued".to_string(),
-        _ => format!(
-            "{total} {} · Click a row to move it to the top",
-            if total == 1 { "track" } else { "tracks" }
-        ),
-    };
-    let header = row()
-        .w_full()
-        .px(32.0)
-        .pt(24.0)
-        .pb(16.0)
-        .gap(12.0)
-        .items_center()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text("Queue").font(H2).color(p.text))
-                .child(text(summary).font(META).color(p.muted).truncate()),
-        )
-        .child(
-            secondary_button("clear-queue", "Clear queue", p)
-                .on_press(|s: &mut State| app::clear_queue(s)),
-        );
-
-    let body = if total == 0 {
-        empty_screen(
-            p,
-            Icon::Queue,
-            "The queue is empty",
-            "Play any track from the library to start a Sonos queue. Right-click library tracks to add them, and click a queued row to move it to the top and play it.",
-            vec![
-                primary_button("queue-library", "Open library", Some(Icon::Music), p)
-                    .on_press(|s: &mut State| s.tab = Tab::Library),
-            ],
-        )
-    } else {
-        let palette = *p;
-        col()
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .child(list_head(&["#", "", "TITLE", "ALBUM", "TIME", ""], p))
-            .child(el().h(1.0).w_full().fill(p.hairline))
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(
-                        col()
-                            .w_full()
-                            .px(16.0)
-                            .pt(8.0)
-                            .pb(20.0)
-                            .gap(2.0)
-                            .growth(GrowthSpec::default())
-                            .virtual_rows(
-                                s.queue.len(),
-                                56.0,
-                                |s: &State, i| {
-                                    format!(
-                                        "q-{}-{}",
-                                        i,
-                                        s.queue.get(i).map(|t| t.id).unwrap_or_default()
-                                    )
-                                    .into()
-                                },
-                                move |s: &State, i| queue_row(s, &palette, i),
-                            )
-                            .on_visible_rows(|s: &mut State, range| {
-                                app::request_queue_covers(s, range);
-                                false
-                            }),
-                    ),
-            )
-    };
-
-    col()
-        .key("queue")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .child(header)
-        .child(body)
-}
 
 fn queue_row(s: &State, p: &Palette, index: usize) -> El {
     let Some(track) = s.queue.get(index) else {
