@@ -2030,17 +2030,15 @@ fn transport_row(s: &State, playing: bool, live: bool, p: &Palette) -> El {
         .font(MONO)
         .color(p.faint)
     };
-    let mut row_el = row()
+    row()
         .w_full()
         .gap(14.0)
         .items_center()
         .child(prev)
         .child(play_pause_button("play-pause", playing, 56.0, p))
-        .child(next);
-    if playing {
-        row_el = row_el.child(on_live_badge(p));
-    }
-    row_el.child(el().grow(1.0)).child(position)
+        .child(next)
+        .child(el().grow(1.0))
+        .child(position)
 }
 
 fn play_pause_button(key: &str, playing: bool, size: f32, p: &Palette) -> El {
@@ -2066,42 +2064,7 @@ fn play_pause_button(key: &str, playing: bool, size: f32, p: &Palette) -> El {
             p.on_accent,
         ));
 
-    let mut wrap = el().key(format!("{key}-wrap")).size(size, size);
-    if playing {
-        for delay in [0.0_f64, 1.0] {
-            let ring = el()
-                .size(size, size)
-                .radius(size / 2.0)
-                .border((size * 0.035).max(1.5), p.accent.alpha(0.55))
-                .looping(LoopSpec::scale(2.0, delay, 0.96, 1.42));
-            wrap = wrap.child(
-                el().absolute(0.0, 0.0)
-                    .size(size, size)
-                    .looping(LoopSpec::opacity(2.0, delay, 0.0, 0.65))
-                    .child(ring),
-            );
-        }
-    }
-    wrap.child(button)
-}
-
-fn on_live_badge(p: &Palette) -> El {
-    row()
-        .key("on-live")
-        .h(24.0)
-        .px(9.0)
-        .gap(6.0)
-        .items_center()
-        .radius(12.0)
-        .fill(p.accent_soft)
-        .border(1.0, p.accent.alpha(0.35))
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(p.accent)
-                .looping(LoopSpec::opacity(1.3, 0.0, 0.3, 1.0)),
-        )
-        .child(text("ON LIVE").font(OVERLINE).color(p.accent))
+    button
 }
 
 fn round_button(key: &str, kind: Icon, size: f32, accent: bool, p: &Palette) -> El {
