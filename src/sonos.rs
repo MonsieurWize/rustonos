@@ -453,7 +453,6 @@ fn queue_uri(speaker_id: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueInsert {
     End,
-    Next,
     At(u32),
 }
 
@@ -492,9 +491,10 @@ fn add_uri_to_queue(
     insert: QueueInsert,
 ) -> Result<QueueAdd, String> {
     let metadata = didl(track, url);
+    // Sonos inserts before DesiredFirstTrackNumberEnqueued in normal play mode.
+    // EnqueueAsNext is only honored in shuffle mode, so insert by position instead.
     let (desired, next) = match insert {
         QueueInsert::End => (0, 0),
-        QueueInsert::Next => (0, 1),
         QueueInsert::At(position) => (position, 0),
     };
     let args = format!(
@@ -1288,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_next_uses_enqueue_as_next_one() {
+    fn queue_next_inserts_after_current_track_by_position() {
         let current = test_track(7);
         let added = test_track(8);
         let queue_uri = queue_uri("uuid:RINCON_TEST");
@@ -1305,7 +1305,7 @@ mod tests {
             3,
             &added,
             &media_url(8),
-            QueueInsert::Next,
+            QueueInsert::At(4),
             4,
             5,
         )
@@ -1324,9 +1324,9 @@ mod tests {
             ]
         );
         let addition = &requests[3].body;
-        assert!(addition.contains("<EnqueueAsNext>1</EnqueueAsNext>"), "{addition}");
+        assert!(addition.contains("<EnqueueAsNext>0</EnqueueAsNext>"), "{addition}");
         assert!(
-            addition.contains("<DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued>"),
+            addition.contains("<DesiredFirstTrackNumberEnqueued>4</DesiredFirstTrackNumberEnqueued>"),
             "{addition}"
         );
     }
@@ -1400,7 +1400,7 @@ mod tests {
         let current = test_track(7);
         let added = test_track(8);
         let queue_uri = queue_uri("uuid:RINCON_TEST");
-        for (insert, enqueue_as_next) in [(QueueInsert::End, "0"), (QueueInsert::Next, "1")] {
+        for (insert, desired) in [(QueueInsert::End, "0"), (QueueInsert::At(2), "2")] {
             let (speaker, worker) = mock_speaker(vec![
                 transport_response("PLAYING"),
                 position_response(&current, &queue_uri, 1, "0:00:12"),
@@ -1442,7 +1442,14 @@ mod tests {
             assert!(
                 requests[3]
                     .body
-                    .contains(&format!("<EnqueueAsNext>{enqueue_as_next}</EnqueueAsNext>")),
+                    .contains("<EnqueueAsNext>0</EnqueueAsNext>"),
+                "{}",
+                requests[3].body
+            );
+            assert!(
+                requests[3].body.contains(&format!(
+                    "<DesiredFirstTrackNumberEnqueued>{desired}</DesiredFirstTrackNumberEnqueued>"
+                )),
                 "{}",
                 requests[3].body
             );

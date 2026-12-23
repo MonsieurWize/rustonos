@@ -1498,7 +1498,8 @@ fn execute_queue_edit(
             })?;
             let insert = match plan.action {
                 QueueAction::End => sonos::QueueInsert::End,
-                QueueAction::Next => sonos::QueueInsert::Next,
+                // Insert immediately before the track after the current one.
+                QueueAction::Next => sonos::QueueInsert::At(plan.expected_first),
             };
             sonos::add_to_queue(
                 speaker,

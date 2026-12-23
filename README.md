@@ -120,7 +120,9 @@ Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows them
   `RemoveAllTracksFromQueue` → `AddURIToQueue` for each track with DIDL-Lite metadata →
   `SetAVTransportURI` to `x-rincon-queue:<RINCON_ID>#0` → `Seek TRACK_NR` → `Play`, including a
   single track. Right-click additions to an existing Rustonos queue use one `AddURIToQueue` with
-  `EnqueueAsNext=0` or `1` and no pause, seek, transport-URI change, `Play`, or queue clearing.
+  `EnqueueAsNext=0`: Add to queue appends (`DesiredFirstTrackNumberEnqueued=0`) and Play next
+  inserts at the current track number + 1, with no pause, seek, transport-URI change, `Play`, or
+  queue clearing.
   Clicking a Queue row moves it to the top with `ReorderTracksInQueue` and then seeks and plays it
   (or only seeks/plays when the row is already current), without clearing or re-adding the queue.
   Whether a speaker's firmware avoids audible rebuffering during a single `AddURIToQueue` still
