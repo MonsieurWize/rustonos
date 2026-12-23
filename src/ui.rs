@@ -1444,8 +1444,7 @@ fn now_hero(
                     eq_bars(4.0, p.accent, p)
                 } else {
                     el().w(14.0)
-                })
-                .child(text("NOW PLAYING").font(OVERLINE).color(p.faint)),
+                }),
         )
         .child(
             text(showing.title.clone())
