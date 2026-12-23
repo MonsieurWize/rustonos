@@ -1842,8 +1842,9 @@ fn cd_artwork(
         .and_then(|c| c.to_uppercase().next())
         .unwrap_or('R');
     let radius = size / 2.0;
+    let ring = (size * 0.012).max(1.0);
     let hub = (size * 0.21).max(12.0);
-    let hole = (size * 0.07).max(4.0);
+    let hole = (hub - ring * 2.0).max(4.0);
 
     let art = if let Some(image) = showing
         .cover_id
@@ -1902,7 +1903,7 @@ fn cd_artwork(
                     el().size(hub, hub)
                         .radius(hub / 2.0)
                         .fill(Color::BLACK.alpha(0.22))
-                        .border((size * 0.012).max(1.0), Color::WHITE.alpha(0.35))
+                        .border(ring, Color::WHITE.alpha(0.35))
                         .center()
                         .child(
                             el().size(hole, hole)
