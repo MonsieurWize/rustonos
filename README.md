@@ -12,12 +12,13 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
   If the PC has several network cards (Hyper-V/WSL/VPN virtual adapters, for example), open
   **Settings** at the bottom of the sidebar, pick the **Network** tab and choose the Ethernet or
   Wi-Fi card on the Sonos network: discovery and the embedded media server then use that card's
-  IPv4 address. Settings also has **Theme** (eight built-in themes) and **About** (version and app
-  info).
+  IPv4 address. Settings also has **Theme** (eight built-in themes), **Navidrome server** and
+  **About** (version and app info).
 - **Builds a library** from your Music folder, from files and folders you add or drop on the
-  window, and optionally from a **Navidrome (Subsonic) server**. Press **Navidrome** in the
-  Library to enter the server URL, username and password: the whole catalogue is loaded with its
-  album covers, which also appear on Now playing. Settings are saved locally in `prefs.json`.
+  window, and optionally from a **Navidrome (Subsonic) server**. Press **+ Add Navidrome server**
+  in the Library to open the Navidrome server tab in Settings, then enter the server URL,
+  username and password: the whole catalogue is loaded with its album covers, which also appear
+  on Now playing. Settings are saved locally in `prefs.json`.
 - **Plays on Sonos**: Rustonos embeds a small HTTP media server, gives the speaker a local URL for
   each track and drives playback over UPnP AVTransport and RenderingControl. Navidrome tracks are
   proxied through this server, with Range requests forwarded so seeking works.
@@ -79,10 +80,13 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
    when the speaker is playing a direct or external source outside a Rustonos queue. Duplicate
    tracks are supported and the queue is capped at 150 tracks. **Lire aléatoire** plays a random
    selection from the whole library (or from the connected Navidrome catalogue).
-4. **Navidrome**: open the Library, press **Navidrome**, fill in the server URL (for example
-   `http://192.168.1.10:4533`), username and password, then **Connect**. Rustonos reads all songs
-   and album art and adds them to the library next to local tracks; **Sync** refreshes them, and
-   **Lire aléatoire** asks Navidrome for random songs even if you did not sync the whole library.
+4. **Navidrome**: open the Library, press **+ Add Navidrome server** to open **Settings →
+   Navidrome server**, fill in the server URL (for example `http://192.168.1.10:4533`), username
+   and password, then **Connect**. Once added, the **+ Add Navidrome server** button disappears
+   from the Library and the server is managed from that Settings tab.
+   Rustonos reads all songs and album art and adds them to the library next to local tracks;
+   **Sync** refreshes them, and **Lire aléatoire** asks Navidrome for random songs even if you did
+   not sync the whole library.
 5. **Now playing** shows the current track on a spinning CD (artwork or artwork derived from the
    track) with a grain-gradient overlay, the seek bar, transport buttons and volume. While playing,
    the Play button pulses with an **ON LIVE** badge. The real Sonos queue Rustonos started, including
@@ -198,7 +202,7 @@ cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 
 Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `library-menu`, `navidrome`, `empty`,
 `library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`,
-`settings-theme`, `settings-about`.
+`settings-theme`, `settings-navidrome`, `settings-about`.
 They use fixture data and do not touch the network. To inspect another palette, set
 `RUSTONOS_THEME` to a theme key from [Themes](#themes); for example in PowerShell:
 

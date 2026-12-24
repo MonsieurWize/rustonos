@@ -97,6 +97,7 @@ pub enum SettingsTab {
     #[default]
     Network,
     Theme,
+    Navidrome,
     About,
 }
 

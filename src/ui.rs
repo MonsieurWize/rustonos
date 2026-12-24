@@ -695,7 +695,7 @@ fn settings_dialog(
                 .gap(2.0)
                 .child(text("Settings").font(H2).color(p.text))
                 .child(
-                    text("Network, theme and app information.")
+                    text("Network, Navidrome, theme and app information.")
                         .font(META)
                         .color(p.muted)
                         .truncate(),
@@ -721,11 +721,13 @@ fn settings_dialog(
     let content = match s.settings_tab {
         SettingsTab::Network => network_settings(s, p),
         SettingsTab::Theme => theme_settings(p, system, selected_theme),
+        SettingsTab::Navidrome => navidrome_settings(s, p),
         SettingsTab::About => about_settings(s, p),
     };
     let footer_note = match s.settings_tab {
         SettingsTab::Network => "The choice is saved automatically.",
         SettingsTab::Theme => "Applied immediately and saved automatically.",
+        SettingsTab::Navidrome => "Server details are saved locally in prefs.json.",
         SettingsTab::About => "",
     };
     let footer = row()
@@ -747,7 +749,7 @@ fn settings_dialog(
         .key("settings-dialog")
         .role("dialog")
         .label("Settings")
-        .description("Network card, theme and app information.")
+        .description("Network card, Navidrome server, theme and app information.")
         .modal_tx(true, app::close_settings)
         .w(540.0)
         .max_h(560.0)
@@ -776,6 +778,7 @@ fn settings_tabs(s: &State, p: &Palette) -> El {
     let entries = [
         (SettingsTab::Network, "Network", "settings-tab-network"),
         (SettingsTab::Theme, "Theme", "settings-tab-theme"),
+        (SettingsTab::Navidrome, "Navidrome server", "settings-tab-navidrome"),
         (SettingsTab::About, "About", "settings-tab-about"),
     ];
     let mut bar = row()
@@ -957,6 +960,126 @@ fn theme_card(
                 } else {
                     el()
                 }),
+        )
+}
+
+fn navidrome_settings(s: &State, p: &Palette) -> El {
+    let remote = s
+        .library
+        .iter()
+        .filter(|track| track.remote_url.is_some())
+        .count();
+    let status = if s.nav_loading {
+        "Syncing the Navidrome library…".to_string()
+    } else if let Some(err) = &s.nav_error {
+        format!("Sync failed: {}", app::short_error(err))
+    } else if let Some(config) = &s.nav_config {
+        format!("Connected to {} · {remote} Navidrome tracks", config.server)
+    } else {
+        "Connect a Navidrome (Subsonic) server to load its songs and covers.".to_string()
+    };
+    let status_color = if s.nav_error.is_some() {
+        p.danger
+    } else if s.nav_loading || s.nav_config.is_some() {
+        p.accent
+    } else {
+        p.faint
+    };
+
+    let input_base = |edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str| {
+        text_input(edit, BODY)
+            .key(key)
+            .label(label)
+            .placeholder(placeholder, p.faint)
+            .color(p.text)
+            .single_line()
+            .h(38.0)
+            .px(12.0)
+            .py(9.0)
+            .radius(10.0)
+            .fill(p.surface)
+            .border(1.0, p.border)
+    };
+
+    let url = input_base(&s.nav_url, "nav-url", "Navidrome server URL", "http://192.168.1.10:4533")
+        .on_edit(|s: &mut State| &mut s.nav_url);
+    let user = input_base(&s.nav_user, "nav-user", "Navidrome username", "Username")
+        .on_edit(|s: &mut State| &mut s.nav_user);
+    let password = input_base(
+        &s.nav_password,
+        "nav-password",
+        "Navidrome password",
+        "Password",
+    )
+    .secure()
+    .on_edit(|s: &mut State| &mut s.nav_password);
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .w_full()
+                .padding(14.0)
+                .radius(12.0)
+                .fill(p.bg)
+                .border(1.0, p.hairline)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(status_color))
+                        .child(text("NAVIDROME SERVER").font(OVERLINE).color(p.faint))
+                        .child(el().grow(1.0)),
+                )
+                .child(
+                    text(status)
+                        .font(SMALL)
+                        .color(if s.nav_error.is_some() {
+                            p.danger
+                        } else {
+                            p.muted
+                        })
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(url.grow(1.0).shrink().min_w(0.0))
+                        .child(
+                            primary_button(
+                                "nav-connect",
+                                if s.nav_loading {
+                                    "Syncing…"
+                                } else if s.nav_config.is_some() {
+                                    "Sync"
+                                } else {
+                                    "Connect"
+                                },
+                                None,
+                                p,
+                            )
+                            .on_press(app::connect_navidrome),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(user.grow(1.0).shrink().min_w(0.0))
+                        .child(password.grow(1.0).shrink().min_w(0.0)),
+                ),
+        )
+        .child(
+            text("All songs and album covers are fetched from Navidrome. Settings are saved locally in prefs.json.")
+                .font(TINY)
+                .color(p.faint)
+                .wrap(),
         )
 }
 
@@ -2420,62 +2543,58 @@ fn library(s: &State, p: &Palette) -> El {
             &mut s.query
         });
 
+    let mut toolbar_row = row()
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Library").font(H2).color(p.text))
+                .child(text(summary).font(META).color(p.muted).truncate()),
+        )
+        .child(
+            secondary_button(
+                "play-random",
+                if s.random_loading {
+                    "Loading…"
+                } else {
+                    "Lire aléatoire"
+                },
+                p,
+            )
+            .on_press(app::play_random),
+        );
+    if s.nav_config.is_none() {
+        toolbar_row = toolbar_row.child(
+            secondary_button_icon("nav-add", "Add Navidrome server", Some(Icon::Plus), p)
+                .on_press(app::open_navidrome_settings),
+        );
+    }
+    let toolbar_row = toolbar_row.child(
+        primary_button(
+            "add-music",
+            if s.importing {
+                "Adding…"
+            } else {
+                "Add music"
+            },
+            Some(Icon::Plus),
+            p,
+        )
+        .on_press(app::add_music_dialog),
+    );
+
     let toolbar = col()
         .w_full()
         .px(32.0)
         .pt(24.0)
         .pb(16.0)
         .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("Library").font(H2).color(p.text))
-                        .child(text(summary).font(META).color(p.muted).truncate()),
-                )
-                .child(
-                    secondary_button(
-                        "play-random",
-                        if s.random_loading {
-                            "Loading…"
-                        } else {
-                            "Lire aléatoire"
-                        },
-                        p,
-                    )
-                    .on_press(app::play_random),
-                )
-                .child(
-                    secondary_button(
-                        "nav-toggle",
-                        if s.nav_open { "Close" } else { "Navidrome" },
-                        p,
-                    )
-                    .on_press(|s: &mut State| {
-                        s.nav_open = !s.nav_open;
-                    }),
-                )
-                .child(
-                    primary_button(
-                        "add-music",
-                        if s.importing {
-                            "Adding…"
-                        } else {
-                            "Add music"
-                        },
-                        Some(Icon::Plus),
-                        p,
-                    )
-                    .on_press(app::add_music_dialog),
-                ),
-        )
+        .child(toolbar_row)
         .child(search);
 
     let body = if total == 0 && (s.library_loading || s.nav_loading) {
@@ -2495,18 +2614,22 @@ fn library(s: &State, p: &Palette) -> El {
             vec![],
         )
     } else if total == 0 {
+        let mut actions = vec![
+            primary_button("library-add", "Add music", Some(Icon::Plus), p)
+                .on_press(app::add_music_dialog),
+        ];
+        if s.nav_config.is_none() {
+            actions.push(
+                secondary_button_icon("library-nav", "Add Navidrome server", Some(Icon::Plus), p)
+                    .on_press(app::open_navidrome_settings),
+            );
+        }
         empty_screen(
             p,
             Icon::Music,
             "Your library is empty",
             "Add audio files from anywhere on this PC, drop them straight onto this window, or load your Navidrome library.",
-            vec![
-                primary_button("library-add", "Add music", Some(Icon::Plus), p)
-                    .on_press(app::add_music_dialog),
-                secondary_button("library-nav", "Connect Navidrome", p).on_press(|s: &mut State| {
-                    s.nav_open = true;
-                }),
-            ],
+            actions,
         )
     } else if shown == 0 {
         empty_screen(
@@ -2570,134 +2693,14 @@ fn library(s: &State, p: &Palette) -> El {
             )
     };
 
-    let mut page = col()
+    col()
         .key("library")
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .child(toolbar);
-    if s.nav_open {
-        page = page.child(navidrome_panel(s, p));
-    }
-    page.child(body)
-}
-
-fn navidrome_panel(s: &State, p: &Palette) -> El {
-    let remote = s
-        .library
-        .iter()
-        .filter(|track| track.remote_url.is_some())
-        .count();
-    let status = if s.nav_loading {
-        "Syncing the Navidrome library…".to_string()
-    } else if let Some(err) = &s.nav_error {
-        format!("Sync failed: {}", app::short_error(err))
-    } else if let Some(config) = &s.nav_config {
-        format!("Connected to {} · {remote} Navidrome tracks", config.server)
-    } else {
-        "Connect a Navidrome (Subsonic) server to load its songs and covers.".to_string()
-    };
-    let status_color = if s.nav_error.is_some() {
-        p.danger
-    } else if s.nav_loading || s.nav_config.is_some() {
-        p.accent
-    } else {
-        p.faint
-    };
-
-    let input_base = |edit: &rune::TextEdit, key: &str, label: &str, placeholder: &str| {
-        text_input(edit, BODY)
-            .key(key)
-            .label(label)
-            .placeholder(placeholder, p.faint)
-            .color(p.text)
-            .single_line()
-            .h(38.0)
-            .px(12.0)
-            .py(9.0)
-            .radius(10.0)
-            .fill(p.bg)
-            .border(1.0, p.border)
-    };
-
-    let url = input_base(&s.nav_url, "nav-url", "Navidrome server URL", "http://192.168.1.10:4533")
-        .on_edit(|s: &mut State| &mut s.nav_url);
-    let user = input_base(&s.nav_user, "nav-user", "Navidrome username", "Username")
-        .on_edit(|s: &mut State| &mut s.nav_user);
-    let password = input_base(
-        &s.nav_password,
-        "nav-password",
-        "Navidrome password",
-        "Password",
-    )
-    .secure()
-    .on_edit(|s: &mut State| &mut s.nav_password);
-
-    col().w_full().px(32.0).pb(16.0).child(
-        col()
-            .w_full()
-            .padding(14.0)
-            .radius(12.0)
-            .fill(p.surface)
-            .border(1.0, p.hairline)
-            .gap(10.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(status_color))
-                    .child(text("NAVIDROME SERVER").font(OVERLINE).color(p.faint))
-                    .child(el().grow(1.0))
-                    .child(
-                        text(status)
-                            .font(SMALL)
-                            .color(if s.nav_error.is_some() {
-                                p.danger
-                            } else {
-                                p.muted
-                            })
-                            .truncate(),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(url.grow(1.0).shrink().min_w(0.0))
-                    .child(
-                        primary_button(
-                            "nav-connect",
-                            if s.nav_loading {
-                                "Syncing…"
-                            } else if s.nav_config.is_some() {
-                                "Sync"
-                            } else {
-                                "Connect"
-                            },
-                            None,
-                            p,
-                        )
-                        .on_press(app::connect_navidrome),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(user.grow(1.0).shrink().min_w(0.0))
-                    .child(password.grow(1.0).shrink().min_w(0.0)),
-            )
-            .child(
-                text("All songs and album covers are fetched from Navidrome. Settings are saved locally in prefs.json.")
-                    .font(TINY)
-                    .color(p.faint)
-                    .wrap(),
-            ),
-    )
+        .child(toolbar)
+        .child(body)
 }
 
 fn list_head(labels: &[&str; 6], p: &Palette) -> El {
@@ -3138,7 +3141,11 @@ fn primary_button(key: &str, label: &str, kind: Option<Icon>, p: &Palette) -> El
 }
 
 fn secondary_button(key: &str, label: &str, p: &Palette) -> El {
-    row()
+    secondary_button_icon(key, label, None, p)
+}
+
+fn secondary_button_icon(key: &str, label: &str, kind: Option<Icon>, p: &Palette) -> El {
+    let mut el = row()
         .key(key)
         .role("button")
         .label(label)
@@ -3146,14 +3153,19 @@ fn secondary_button(key: &str, label: &str, p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .h(38.0)
         .px(14.0)
+        .gap(7.0)
         .center()
+        .items_center()
         .radius(10.0)
         .fill(p.surface)
         .border(1.0, p.border)
         .hover_fill(p.hover)
         .press_fill(p.press)
-        .press_scale(0.98)
-        .child(text(label).font(BUTTON).color(p.text))
+        .press_scale(0.98);
+    if let Some(kind) = kind {
+        el = el.child(icon(kind, 13.0, p.text));
+    }
+    el.child(text(label).font(BUTTON).color(p.text))
 }
 
 fn ghost_button(key: &str, label: &str, p: &Palette) -> El {

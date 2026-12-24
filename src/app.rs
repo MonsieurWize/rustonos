@@ -215,7 +215,6 @@ pub struct State {
     pub nav_url: TextEdit,
     pub nav_user: TextEdit,
     pub nav_password: TextEdit,
-    pub nav_open: bool,
     pub nav_config: Option<navidrome::Config>,
     pub nav_loading: bool,
     pub nav_error: Option<String>,
@@ -318,7 +317,6 @@ impl State {
             nav_url: TextEdit::new(""),
             nav_user: TextEdit::new(""),
             nav_password: TextEdit::new(""),
-            nav_open: false,
             nav_config: None,
             nav_loading: false,
             nav_error: None,
@@ -884,7 +882,6 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.library.extend(tracks);
                 library::sort(&mut s.library);
                 s.nav_error = None;
-                s.nav_open = false;
                 logging::push(format!("Navidrome: {count} track(s) loaded"));
                 s.toast(format!("Navidrome: {count} track(s) loaded."));
                 s.rebuild_visible();
@@ -1197,11 +1194,21 @@ pub fn scan_again(s: &mut State, tx: &mut Tx) {
 
 /// Opens the Settings dialog and refreshes the network-card list.
 pub fn open_settings(s: &mut State, tx: &mut Tx) {
+    open_settings_tab(s, tx, s.settings_tab);
+}
+
+/// Opens the Settings dialog on the Navidrome server tab.
+pub fn open_navidrome_settings(s: &mut State, tx: &mut Tx) {
+    open_settings_tab(s, tx, SettingsTab::Navidrome);
+}
+
+fn open_settings_tab(s: &mut State, tx: &mut Tx, tab: SettingsTab) {
     if !s.demo {
         s.refresh_network();
     }
     s.track_menu = None;
     s.settings_open = true;
+    s.settings_tab = tab;
     tx.instant();
 }
 
@@ -2822,13 +2829,6 @@ impl State {
                     generation: self.playback_generation,
                 });
             }
-            "navidrome" => {
-                self.tab = Tab::Library;
-                self.nav_open = true;
-                self.nav_url.text = "http://192.168.1.10:4533".into();
-                self.nav_user.text = "alice".into();
-                self.nav_password.text = "secret".into();
-            }
             "desktop" => {
                 self.tab = Tab::NowPlaying;
                 self.desktop_enabled = true;
@@ -2915,13 +2915,24 @@ impl State {
         if kind == "drop" {
             self.drop_hover = true;
         }
-        if kind == "settings" || kind == "settings-theme" || kind == "settings-about" {
+        if kind == "settings"
+            || kind == "settings-theme"
+            || kind == "settings-about"
+            || kind == "settings-navidrome"
+            || kind == "navidrome"
+        {
             self.settings_open = true;
             self.settings_tab = match kind {
                 "settings-theme" => SettingsTab::Theme,
                 "settings-about" => SettingsTab::About,
+                "settings-navidrome" | "navidrome" => SettingsTab::Navidrome,
                 _ => SettingsTab::Network,
             };
+            if matches!(kind, "settings-navidrome" | "navidrome") {
+                self.nav_url.text = "http://192.168.1.10:4533".into();
+                self.nav_user.text = "alice".into();
+                self.nav_password.text = "secret".into();
+            }
             self.interfaces = vec![
                 network::Interface {
                     name: "vEthernet (Default Switch)".into(),
