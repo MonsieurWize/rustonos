@@ -11,31 +11,51 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 pub const BITS: u16 = 16;
 pub const BYTES_PER_FRAME: usize = (CHANNELS as usize) * (BITS as usize / 8);
 
-/// Sonos keeps some audio in store; a short burst helps bridge Wi-Fi hiccups.
+/// Keep the kernel socket buffer small so TCP backpressure reflects the speaker's actual
+/// consumption rate promptly instead of hiding hundreds of milliseconds of drift/latency.
+pub const STREAM_SEND_BUFFER_BYTES: usize = 4 * 1024;
+
+/// Backlog held in each client's own queue. It stays below the socket send buffer so a new
+/// connection starts with live audio only: Sonos drops connections that are handed a large
+/// pre-filled burst immediately after the WAV header.
+const TARGET_BUFFER_MS: usize = 20;
+const TARGET_BUFFER_FRAMES: usize = SAMPLE_RATE as usize * TARGET_BUFFER_MS / 1000;
+/// Hard cap if the speaker stalls completely; the controller normally keeps the queue near
+/// TARGET_BUFFER_FRAMES and the oldest audio is dropped only as a last-resort latency bound.
 const MAX_BUFFER_MS: usize = 400;
-const MAX_BUFFER_BYTES: usize = SAMPLE_RATE as usize * BYTES_PER_FRAME * MAX_BUFFER_MS / 1000;
-/// WASAPI loopback delivers nothing while the PC is silent; pad with 20 ms of silence.
-const SILENCE_MS: usize = 20;
-const SILENCE_BYTES: usize = SAMPLE_RATE as usize * BYTES_PER_FRAME * SILENCE_MS / 1000;
-const READ_WAIT: Duration = Duration::from_millis(SILENCE_MS as u64);
+const MAX_BUFFER_FRAMES: usize = SAMPLE_RATE as usize * MAX_BUFFER_MS / 1000;
+
+/// Adaptive output/input frame ratio. Real sound-card and Sonos clocks differ by a few tens
+/// to a few hundred ppm; resampling slightly +/-1.5 % keeps the queue at its target forever.
+const MIN_RATE: f64 = 0.985;
+const MAX_RATE: f64 = 1.015;
+/// Integral authority is far above real crystal drift (typically < 0.02 %) but bounded so a
+/// temporary capture/network gap cannot wind the pitch far off before recovering.
+const MAX_INTEGRAL: f64 = 0.003;
+const RATE_KP: f64 = 0.006;
+const RATE_KI: f64 = 0.001;
+const FILL_FILTER_SECS: f64 = 0.5;
+const CONTROL_MIN_INTERVAL: Duration = Duration::from_millis(10);
+
+type Frame = [i16; 2];
 
 struct ClientState {
     id: u64,
-    buf: VecDeque<u8>,
+    buf: VecDeque<Frame>,
+    resampler: Resampler,
 }
 
 struct StreamState {
     active: bool,
     generation: u64,
     error: Option<String>,
-    history: VecDeque<u8>,
     clients: Vec<ClientState>,
     next_client: u64,
 }
@@ -53,7 +73,6 @@ impl AudioStream {
                 active: false,
                 generation: 0,
                 error: None,
-                history: VecDeque::with_capacity(MAX_BUFFER_BYTES),
                 clients: Vec::new(),
                 next_client: 0,
             }),
@@ -66,7 +85,6 @@ impl AudioStream {
     pub fn begin(&self) -> u64 {
         let mut st = self.lock();
         st.generation = st.generation.wrapping_add(1);
-        st.history.clear();
         st.clients.clear();
         st.active = true;
         st.error = None;
@@ -74,17 +92,24 @@ impl AudioStream {
         st.generation
     }
 
+    /// Pushes 48 kHz stereo 16-bit little-endian PCM. `bytes` must contain complete 4-byte
+    /// frames; any trailing partial frame is ignored.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn push(&self, generation: u64, bytes: &[u8]) -> bool {
+        let frames: Vec<Frame> = bytes.chunks_exact(BYTES_PER_FRAME).map(decode_frame).collect();
         let mut st = self.lock();
         if !st.active || st.generation != generation {
             return false;
         }
-        append_capped(&mut st.history, bytes);
-        for client in &mut st.clients {
-            append_capped(&mut client.buf, bytes);
+        if !frames.is_empty() {
+            for client in &mut st.clients {
+                let dropped = append_capped(&mut client.buf, &frames, MAX_BUFFER_FRAMES);
+                if dropped > 0 {
+                    client.resampler.discard_front(dropped);
+                }
+            }
+            self.cv.notify_all();
         }
-        self.cv.notify_all();
         true
     }
 
@@ -93,7 +118,6 @@ impl AudioStream {
         let mut st = self.lock();
         if st.generation == generation {
             st.active = false;
-            st.history.clear();
             st.clients.clear();
             self.cv.notify_all();
         }
@@ -103,7 +127,6 @@ impl AudioStream {
     pub fn close(&self) {
         let mut st = self.lock();
         st.active = false;
-        st.history.clear();
         st.clients.clear();
         self.cv.notify_all();
     }
@@ -114,7 +137,6 @@ impl AudioStream {
         let mut st = self.lock();
         if st.generation == generation {
             st.active = false;
-            st.history.clear();
             st.clients.clear();
             st.error = Some(message);
             self.cv.notify_all();
@@ -129,7 +151,8 @@ impl AudioStream {
         self.lock().error.clone()
     }
 
-    /// Adds a listener with its own queue, primed with the recent burst.
+    /// Adds a listener with an empty queue: it starts at the current live point and waits for
+    /// a small fresh pre-buffer instead of receiving old audio in one burst.
     pub fn subscribe(self: &Arc<Self>) -> Option<StreamReader> {
         let mut st = self.lock();
         if !st.active {
@@ -137,14 +160,22 @@ impl AudioStream {
         }
         let id = st.next_client;
         st.next_client = st.next_client.wrapping_add(1);
-        let buf = st.history.clone();
-        st.clients.push(ClientState { id, buf });
+        st.clients.push(ClientState {
+            id,
+            buf: VecDeque::with_capacity(MAX_BUFFER_FRAMES),
+            resampler: Resampler::new(),
+        });
         Some(StreamReader {
             stream: Arc::clone(self),
             generation: st.generation,
             id,
             header: wav_header(),
             header_pos: 0,
+            clock: ClockSync::new(),
+            started: false,
+            pending: [0; BYTES_PER_FRAME],
+            pending_pos: 0,
+            pending_len: 0,
         })
     }
 
@@ -159,32 +190,184 @@ impl Default for AudioStream {
     }
 }
 
-fn append_capped(buf: &mut VecDeque<u8>, bytes: &[u8]) {
-    if bytes.len() >= MAX_BUFFER_BYTES {
+fn decode_frame(chunk: &[u8]) -> Frame {
+    [
+        i16::from_le_bytes([chunk[0], chunk[1]]),
+        i16::from_le_bytes([chunk[2], chunk[3]]),
+    ]
+}
+
+/// Appends frames to a bounded queue and returns how many oldest frames were dropped.
+fn append_capped(buf: &mut VecDeque<Frame>, frames: &[Frame], cap: usize) -> usize {
+    let old_len = buf.len();
+    if frames.len() >= cap {
         buf.clear();
-        buf.extend(&bytes[bytes.len() - MAX_BUFFER_BYTES..]);
-        return;
+        buf.extend(frames[frames.len() - cap..].iter().copied());
+        return old_len + frames.len() - cap;
     }
-    buf.extend(bytes);
-    let excess = buf.len().saturating_sub(MAX_BUFFER_BYTES);
+    buf.extend(frames.iter().copied());
+    let excess = buf.len().saturating_sub(cap);
     if excess > 0 {
         buf.drain(..excess);
     }
+    excess
 }
 
-/// Reader for `/stream.wav`: WAV header followed by live PCM, with silence padding.
+/// Streaming linear resampler that consumes whole frames from the client queue.
+/// `position` is the fractional index of the next output frame relative to the queue front.
+struct Resampler {
+    position: f64,
+}
+
+impl Resampler {
+    fn new() -> Self {
+        Self { position: 0.0 }
+    }
+
+    /// Called when the queue cap drops frames from its front. Keeps the read position aligned.
+    fn discard_front(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        let shift = frames as f64;
+        if self.position <= shift {
+            self.position = 0.0;
+        } else {
+            self.position -= shift;
+        }
+    }
+
+    /// Generates up to `max_frames` output frames, consuming input frames as needed.
+    /// `step` is input frames per output frame (1 / playback rate ratio).
+    fn produce(
+        &mut self,
+        buf: &mut VecDeque<Frame>,
+        out: &mut [u8],
+        max_frames: usize,
+        step: f64,
+    ) -> usize {
+        let max_frames = max_frames.min(out.len() / BYTES_PER_FRAME);
+        let mut produced = 0;
+        while produced < max_frames {
+            let whole = self.position.floor() as usize;
+            let frac = self.position - whole as f64;
+            let extra = if frac > 0.0 { 2 } else { 1 };
+            if buf.len() < whole + extra {
+                break;
+            }
+            if whole > 0 {
+                buf.drain(..whole);
+                self.position -= whole as f64;
+            }
+            let current = buf[0];
+            let frame = if frac <= 0.0 {
+                current
+            } else {
+                let next = buf[1];
+                let f = frac as f32;
+                let left = current[0] as f32 + (next[0] as f32 - current[0] as f32) * f;
+                let right = current[1] as f32 + (next[1] as f32 - current[1] as f32) * f;
+                [round_sample(left), round_sample(right)]
+            };
+            let offset = produced * BYTES_PER_FRAME;
+            out[offset..offset + 2].copy_from_slice(&frame[0].to_le_bytes());
+            out[offset + 2..offset + 4].copy_from_slice(&frame[1].to_le_bytes());
+            produced += 1;
+            self.position += step;
+        }
+        produced
+    }
+}
+
+fn round_sample(value: f32) -> i16 {
+    value.round().clamp(-32_768.0, 32_767.0) as i16
+}
+
+/// Per-listener clock-drift controller. `ratio` is output frames per input frame:
+/// a ratio below 1 consumes input faster (drains a growing queue), above 1 stretches it.
+struct ClockSync {
+    ratio: f64,
+    integral: f64,
+    filtered_fill: f64,
+    last_update: Option<Instant>,
+}
+
+impl ClockSync {
+    fn new() -> Self {
+        Self {
+            ratio: 1.0,
+            integral: 0.0,
+            filtered_fill: TARGET_BUFFER_FRAMES as f64,
+            last_update: None,
+        }
+    }
+
+    fn step(&self) -> f64 {
+        1.0 / self.ratio
+    }
+
+    fn update(&mut self, fill_frames: usize, now: Instant) {
+        let dt = match self.last_update {
+            None => {
+                self.last_update = Some(now);
+                self.filtered_fill = fill_frames as f64;
+                return;
+            }
+            Some(previous) => now.saturating_duration_since(previous).as_secs_f64(),
+        };
+        if dt < CONTROL_MIN_INTERVAL.as_secs_f64() {
+            return;
+        }
+        self.last_update = Some(now);
+        self.adjust(fill_frames, dt.min(0.25));
+    }
+
+    fn adjust(&mut self, fill_frames: usize, dt: f64) {
+        let alpha = (dt / FILL_FILTER_SECS).clamp(0.0, 1.0);
+        self.filtered_fill += alpha * (fill_frames as f64 - self.filtered_fill);
+        let target = TARGET_BUFFER_FRAMES as f64;
+        let error = (self.filtered_fill - target) / target;
+        // Only integrate near the target: a startup/stall error must not wind up the pitch.
+        if error.abs() < 0.35 {
+            self.integral =
+                (self.integral - RATE_KI * error * dt).clamp(-MAX_INTEGRAL, MAX_INTEGRAL);
+        }
+        // Too much buffered audio means the PC produces faster than the speaker consumes:
+        // lower the output/input ratio to consume input faster. Too little -> raise it.
+        self.ratio = (1.0 + self.integral - RATE_KP * error).clamp(MIN_RATE, MAX_RATE);
+    }
+}
+
+/// Reader for `/stream.wav`: WAV header followed by live PCM. Silence is generated by the
+/// capture thread; the reader only waits for real data or end of stream and adapts its
+/// resampling ratio to the listener's consumption clock.
 pub struct StreamReader {
     stream: Arc<AudioStream>,
     generation: u64,
     id: u64,
     header: [u8; 44],
     header_pos: usize,
+    clock: ClockSync,
+    started: bool,
+    pending: [u8; BYTES_PER_FRAME],
+    pending_pos: usize,
+    pending_len: usize,
 }
 
 impl Read for StreamReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
+        }
+        if self.pending_pos < self.pending_len {
+            let n = (self.pending_len - self.pending_pos).min(out.len());
+            out[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+            self.pending_pos += n;
+            if self.pending_pos == self.pending_len {
+                self.pending_pos = 0;
+                self.pending_len = 0;
+            }
+            return Ok(n);
         }
         if self.header_pos < self.header.len() {
             let n = (self.header.len() - self.header_pos).min(out.len());
@@ -193,48 +376,68 @@ impl Read for StreamReader {
             return Ok(n);
         }
 
+        let into_pending = out.len() < BYTES_PER_FRAME;
+        let max_frames = (out.len() / BYTES_PER_FRAME).max(1);
         let mut st = self.stream.lock();
         loop {
             if !st.active || st.generation != self.generation {
                 return Ok(0);
             }
-            let copied = {
+            let fill = {
+                let Some(client) = st.clients.iter().find(|c| c.id == self.id) else {
+                    return Ok(0);
+                };
+                client.buf.len()
+            };
+            if !self.started {
+                if fill < TARGET_BUFFER_FRAMES {
+                    let (guard, _) = self
+                        .stream
+                        .cv
+                        .wait_timeout(st, Duration::from_millis(25))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    continue;
+                }
+                self.started = true;
+            }
+            self.clock.update(fill, Instant::now());
+            let step = self.clock.step();
+            let produced = {
                 let Some(client) = st.clients.iter_mut().find(|c| c.id == self.id) else {
                     return Ok(0);
                 };
-                if client.buf.is_empty() {
-                    0
-                } else {
-                    let (first, second) = client.buf.as_slices();
-                    let first_n = first.len().min(out.len());
-                    out[..first_n].copy_from_slice(&first[..first_n]);
-                    let mut copied = first_n;
-                    if copied < out.len() {
-                        let second_n = second.len().min(out.len() - copied);
-                        out[copied..copied + second_n].copy_from_slice(&second[..second_n]);
-                        copied += second_n;
+                if into_pending {
+                    let mut scratch = [0u8; BYTES_PER_FRAME];
+                    let n = client
+                        .resampler
+                        .produce(&mut client.buf, &mut scratch, 1, step);
+                    if n == 1 {
+                        self.pending = scratch;
+                        self.pending_len = BYTES_PER_FRAME;
                     }
-                    client.buf.drain(..copied);
-                    copied
+                    n
+                } else {
+                    client
+                        .resampler
+                        .produce(&mut client.buf, out, max_frames, step)
                 }
             };
-            if copied > 0 {
-                return Ok(copied);
+            if produced > 0 {
+                if into_pending {
+                    let n = out.len();
+                    out.copy_from_slice(&self.pending[..n]);
+                    self.pending_pos = n;
+                    return Ok(n);
+                }
+                return Ok(produced * BYTES_PER_FRAME);
             }
-            let (guard, timeout) = self
+            let (guard, _) = self
                 .stream
                 .cv
-                .wait_timeout(st, READ_WAIT)
+                .wait_timeout(st, Duration::from_millis(25))
                 .unwrap_or_else(|e| e.into_inner());
             st = guard;
-            if timeout.timed_out() {
-                if !st.active || st.generation != self.generation {
-                    return Ok(0);
-                }
-                let n = out.len().min(SILENCE_BYTES);
-                out[..n].fill(0);
-                return Ok(n);
-            }
         }
     }
 }
@@ -511,13 +714,43 @@ impl Drop for Capture {
     }
 }
 
+/// Frames of silence for a quiet loopback period, capped per burst so a suspended/slept PC
+/// cannot inject minutes of silence at once.
+#[cfg(any(windows, test))]
+fn silence_frame_count(elapsed: Duration) -> usize {
+    let frames = (elapsed.as_secs_f64() * f64::from(SAMPLE_RATE)).round() as usize;
+    frames.min(SAMPLE_RATE as usize / 5)
+}
+
+/// Replaces digital silence with very low-level dither (+/-1..4 LSB, around -84 dBFS).
+/// Sonos eventually abandons an all-zero WAV stream; inaudible dither keeps the live stream
+/// alive while the PC is quiet.
+#[cfg(any(windows, test))]
+fn fill_dither(pcm: &mut [u8], state: &mut u32) {
+    for frame in pcm.chunks_exact_mut(BYTES_PER_FRAME) {
+        for sample in frame.chunks_exact_mut(2) {
+            *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let magnitude = 1 + ((*state >> 16) & 3) as i16;
+            let value = if *state & 0x8000_0000 != 0 {
+                -magnitude
+            } else {
+                magnitude
+            };
+            sample.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows_capture {
-    use super::{AudioStream, PcmConverter, SampleKind};
+    use super::{
+        AudioStream, BYTES_PER_FRAME, PcmConverter, SampleKind, fill_dither, silence_frame_count,
+    };
+    use crate::logging;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
-    use crate::logging;
+    use std::time::{Duration, Instant};
     use wasapi::{
         AudioCaptureClient, DeviceEnumerator, Direction, Handle, Role, SampleType, StreamMode,
         WasapiError, initialize_mta,
@@ -642,9 +875,17 @@ mod windows_capture {
         buffer: &mut Vec<u8>,
         block_align: usize,
     ) -> Result<(), String> {
+        // WASAPI loopback produces no packets while the PC is silent. Generate the silence
+        // here, on the capture timeline, instead of letting HTTP readers fabricate it on a
+        // read timeout (which turned scheduler/network hiccups into dropouts and added lag).
+        const SILENCE_TRIGGER: Duration = Duration::from_millis(20);
+        const EVENT_WAIT_MS: u32 = 10;
         let mut got_packet = false;
         let mut got_audio = false;
         let mut total_bytes = 0u64;
+        let mut last_packet = Instant::now();
+        let mut silence = Vec::new();
+        let mut dither_state = 0x9E37_79B9u32;
         while !stop.load(Ordering::Relaxed) {
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -672,21 +913,43 @@ mod windows_capture {
                         ));
                     }
                     let bytes = read_frames as usize * block_align;
-                    let pcm = converter.convert(&buffer[..bytes]);
+                    let mut pcm = converter.convert(&buffer[..bytes]);
                     if !got_audio && pcm.iter().any(|&b| b != 0) {
                         got_audio = true;
                         logging::push("WASAPI loopback: first audible samples captured");
                     }
+                    if pcm.iter().all(|&b| b == 0) {
+                        fill_dither(&mut pcm, &mut dither_state);
+                    }
                     total_bytes += pcm.len() as u64;
-                    if !pcm.is_empty() && !stream.push(generation, &pcm) {
-                        logging::push(format!(
-                            "PC audio capture: stream ended after {total_bytes} bytes"
-                        ));
-                        return Ok(());
+                    if !pcm.is_empty() {
+                        if !stream.push(generation, &pcm) {
+                            logging::push(format!(
+                                "PC audio capture: stream ended after {total_bytes} bytes"
+                            ));
+                            return Ok(());
+                        }
+                        last_packet = Instant::now();
                     }
                 }
             }
-            match event.wait_for_event(50) {
+            let now = Instant::now();
+            let quiet = now.saturating_duration_since(last_packet);
+            if quiet >= SILENCE_TRIGGER {
+                let frames = silence_frame_count(quiet);
+                silence.clear();
+                silence.resize(frames * BYTES_PER_FRAME, 0);
+                fill_dither(&mut silence, &mut dither_state);
+                total_bytes += silence.len() as u64;
+                if !stream.push(generation, &silence) {
+                    logging::push(format!(
+                        "PC audio capture: stream ended after {total_bytes} bytes"
+                    ));
+                    return Ok(());
+                }
+                last_packet = now;
+            }
+            match event.wait_for_event(EVENT_WAIT_MS) {
                 Ok(()) => {}
                 Err(WasapiError::EventTimeout) => {}
                 Err(e) => return Err(format!("Loopback capture stopped: {e}")),
@@ -721,6 +984,21 @@ mod tests {
         assert_eq!(u32::from_le_bytes(h[40..44].try_into().unwrap()), u32::MAX);
     }
 
+    fn frame_bytes(frames: &[Frame]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(frames.len() * BYTES_PER_FRAME);
+        for frame in frames {
+            out.extend_from_slice(&frame[0].to_le_bytes());
+            out.extend_from_slice(&frame[1].to_le_bytes());
+        }
+        out
+    }
+
+    fn ramp_frames(count: usize) -> Vec<Frame> {
+        (0..count)
+            .map(|i| [i as i16, -(i as i16)])
+            .collect()
+    }
+
     #[test]
     fn stream_serves_header_then_live_pcm_and_ends() {
         let stream = Arc::new(AudioStream::new());
@@ -732,15 +1010,16 @@ mod tests {
         reader.read_exact(&mut header).unwrap();
         assert_eq!(header, wav_header());
 
-        let pcm = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let frames = ramp_frames(TARGET_BUFFER_FRAMES + 100);
+        let pcm = frame_bytes(&frames);
         assert!(stream.push(generation, &pcm));
         let mut data = [0u8; 8];
         reader.read_exact(&mut data).unwrap();
-        assert_eq!(data, pcm);
+        assert_eq!(data, pcm[..8]);
 
         stream.end(generation);
-        let mut tail = [0u8; 4];
-        assert_eq!(reader.read(&mut tail).unwrap(), 0);
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
     }
 
     #[test]
@@ -753,48 +1032,152 @@ mod tests {
         first.read_exact(&mut header).unwrap();
         second.read_exact(&mut header).unwrap();
 
-        let pcm = [9u8, 8, 7, 6, 5, 4, 3, 2];
+        let frames = ramp_frames(TARGET_BUFFER_FRAMES + 100);
+        let pcm = frame_bytes(&frames);
         assert!(stream.push(generation, &pcm));
         let mut a = [0u8; 8];
         let mut b = [0u8; 8];
         first.read_exact(&mut a).unwrap();
         second.read_exact(&mut b).unwrap();
-        assert_eq!(a, pcm);
-        assert_eq!(b, pcm);
+        assert_eq!(a, pcm[..8]);
+        assert_eq!(b, pcm[..8]);
         stream.end(generation);
     }
 
     #[test]
-    fn active_stream_pads_silence_when_nothing_is_playing() {
+    fn reader_does_not_fabricate_silence_on_timeout() {
         let stream = Arc::new(AudioStream::new());
         let generation = stream.begin();
         let mut reader = stream.subscribe().unwrap();
         let mut header = [0u8; 44];
         reader.read_exact(&mut header).unwrap();
 
-        let mut silence = [0xAAu8; 64];
-        let n = reader.read(&mut silence).unwrap();
-        assert!(n > 0);
-        assert!(silence[..n].iter().all(|&b| b == 0));
-        stream.end(generation);
+        let closer = {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                stream.end(generation);
+            })
+        };
+        let mut buf = [0xAAu8; 64];
+        let n = reader.read(&mut buf).unwrap();
+        closer.join().unwrap();
+        assert_eq!(n, 0);
+        assert!(buf.iter().all(|&b| b == 0xAA));
     }
 
     #[test]
-    fn ring_buffer_keeps_only_the_latest_audio() {
+    fn fresh_connection_starts_at_the_live_point_without_old_audio() {
         let stream = Arc::new(AudioStream::new());
         let generation = stream.begin();
-        let bytes: Vec<u8> = (0..MAX_BUFFER_BYTES + 10)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        assert!(stream.push(generation, &bytes));
+        let old = frame_bytes(&ramp_frames(1000));
+        assert!(stream.push(generation, &old));
 
         let mut reader = stream.subscribe().unwrap();
         let mut header = [0u8; 44];
         reader.read_exact(&mut header).unwrap();
-        let mut out = vec![0u8; MAX_BUFFER_BYTES];
+
+        let live_frames = (100..100 + TARGET_BUFFER_FRAMES + 100)
+            .map(|i| [i as i16, -(i as i16)])
+            .collect::<Vec<_>>();
+        let live = frame_bytes(&live_frames);
+        assert!(stream.push(generation, &live));
+        let mut out = [0u8; 8];
         reader.read_exact(&mut out).unwrap();
-        assert_eq!(out, bytes[10..]);
+        assert_eq!(out, live[..8]);
         stream.end(generation);
+    }
+
+    #[test]
+    fn resampler_passes_through_and_interpolates() {
+        let mut resampler = Resampler::new();
+        let frames = ramp_frames(100);
+        let mut buf: VecDeque<Frame> = frames.iter().copied().collect();
+        let mut out = vec![0u8; frames.len() * BYTES_PER_FRAME];
+        let produced = resampler.produce(&mut buf, &mut out, frames.len(), 1.0);
+        assert_eq!(produced, frames.len());
+        assert_eq!(out, frame_bytes(&frames));
+
+        let mut resampler = Resampler::new();
+        let mut buf: VecDeque<Frame> = [[0, 0], [10, 10]].into_iter().collect();
+        let mut out = [0u8; 12];
+        assert_eq!(resampler.produce(&mut buf, &mut out, 3, 0.5), 3);
+        let samples: Vec<i16> = out
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(samples, vec![0, 0, 5, 5, 10, 10]);
+
+        // Dropping frames from the queue front must shift the read position too.
+        let mut resampler = Resampler::new();
+        let mut buf: VecDeque<Frame> = ramp_frames(20).into_iter().collect();
+        let mut out = [0u8; 8];
+        assert_eq!(resampler.produce(&mut buf, &mut out, 2, 1.0), 2);
+        resampler.discard_front(5);
+        buf.drain(..5);
+        let mut next = [0u8; 4];
+        assert_eq!(resampler.produce(&mut buf, &mut next, 1, 1.0), 1);
+        assert_eq!(i16::from_le_bytes([next[0], next[1]]), 6);
+    }
+
+    #[test]
+    fn clock_sync_absorbs_long_term_drift_without_growing_latency() {
+        for (producer, consumer) in [
+            (48_000.0, 48_000.0),
+            (48_050.0, 48_000.0),
+            (47_950.0, 48_000.0),
+        ] {
+            let mut clock = ClockSync::new();
+            let target = TARGET_BUFFER_FRAMES as f64;
+            let max = MAX_BUFFER_FRAMES as f64;
+            let mut fill = target;
+            let mut min_fill = f64::INFINITY;
+            let mut max_fill = 0.0f64;
+            let dt = 0.01;
+            for _ in 0..60_000 {
+                // 10 minutes of simulated playback at 10 ms control ticks.
+                clock.adjust(fill.round() as usize, dt);
+                fill += producer * dt;
+                let consume = consumer * dt / clock.ratio;
+                assert!(fill >= consume, "queue starved at ratio {}", clock.ratio);
+                fill -= consume;
+                assert!(fill <= max, "queue overflowed at ratio {}", clock.ratio);
+                min_fill = min_fill.min(fill);
+                max_fill = max_fill.max(fill);
+            }
+            let expected = consumer / producer;
+            assert!(
+                (clock.ratio - expected).abs() < 0.0005,
+                "producer {producer}: ratio {} expected {expected}",
+                clock.ratio
+            );
+            assert!(
+                min_fill > target * 0.3 && max_fill < target * 1.8,
+                "producer {producer}: fill range {min_fill}..{max_fill}"
+            );
+        }
+    }
+
+    #[test]
+    fn silence_frame_count_tracks_time_and_is_capped() {
+        assert_eq!(silence_frame_count(Duration::from_millis(20)), 960);
+        assert_eq!(
+            silence_frame_count(Duration::from_secs(60)),
+            SAMPLE_RATE as usize / 5
+        );
+    }
+
+    #[test]
+    fn dither_keeps_silence_non_zero_and_inaudible() {
+        let mut pcm = vec![0u8; 4096];
+        let mut state = 0x9E37_79B9u32;
+        fill_dither(&mut pcm, &mut state);
+        assert!(pcm.iter().any(|&b| b != 0));
+        let samples: Vec<i16> = pcm
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert!(samples.iter().all(|&s| (1..=4).contains(&s.abs())));
     }
 
     #[test]

@@ -159,10 +159,15 @@ cargo run -- --snap settings-theme-midnight.png --scene settings-theme --size 11
   overwrite the UI.
 - **PC audio**: on Windows, WASAPI loopback captures the default playback device, converts its mix
   format to 48 kHz stereo 16-bit PCM and feeds a small live buffer with one queue per listener.
-  A dedicated raw TCP server serves `/stream.wav` over HTTP/1.0 without chunked encoding (which
-  Sonos rejects), sends a streaming WAV header, rejects Range probes and pads silence while the PC
-  is quiet. The speaker is pointed at it with `SetAVTransportURI` and an `audioBroadcast` DIDL
-  item. Windows keeps using its normal output device; Rustonos mirrors it to Sonos.
+  Quiet periods are filled on the capture timeline with an inaudible low-level dither (Sonos
+  abandons an all-zero stream). Each listener has an adaptive resampler driven by its queue fill
+  and TCP backpressure, so clock drift between the PC and the speaker cannot accumulate latency
+  or cause periodic dropouts. New connections start live without replaying old buffered audio,
+  which Sonos rejects if it arrives as a large burst. A dedicated raw TCP server serves
+  `/stream.wav` over HTTP/1.0 without chunked encoding (which Sonos rejects), sends a streaming
+  WAV header and rejects Range probes. The speaker is pointed at it with `SetAVTransportURI` and
+  an `audioBroadcast` DIDL item. Windows keeps using its normal output device; Rustonos mirrors
+  it to Sonos.
 
 ## Limits
 

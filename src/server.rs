@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-use crate::desktop::AudioStream;
+use crate::desktop::{AudioStream, STREAM_SEND_BUFFER_BYTES};
 use crate::library::content_type;
 use crate::logging;
 use crate::model::Track;
@@ -532,9 +532,17 @@ fn serve_remote(
 
 /// Minimal HTTP/1.0 server for the endless WAV stream. Sonos closes the connection to stop.
 fn serve_stream(connection: TcpStream, audio: &Arc<AudioStream>) {
+    // On Windows an accepted socket can inherit the listener's non-blocking mode. Without
+    // this, write_all fails immediately with WSAEWOULDBLOCK as soon as the send buffer fills
+    // instead of waiting for Sonos to consume the stream.
+    let _ = connection.set_nonblocking(false);
     let _ = connection.set_nodelay(true);
     let _ = connection.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = connection.set_write_timeout(Some(Duration::from_secs(15)));
+    // A small kernel send buffer makes TCP backpressure reflect Sonos's real consumption
+    // rate quickly, so the client's adaptive resampler can bound latency and absorb drift.
+    let _ = socket2::SockRef::from(&connection)
+        .set_send_buffer_size(STREAM_SEND_BUFFER_BYTES);
     let peer = connection
         .peer_addr()
         .map(|a| a.to_string())
@@ -651,15 +659,15 @@ contentFeatures.dlna.org: DLNA.ORG_PN=WAV;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_
     }
     logging::push(format!("Stream {peer}: connected, sending audio/wav"));
     let mut writer = &connection;
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 4096];
     let mut sent = 0u64;
-    let mut write_failed = false;
+    let mut write_error = None;
     loop {
         match source.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if writer.write_all(&buf[..n]).is_err() {
-                    write_failed = true;
+                if let Err(err) = writer.write_all(&buf[..n]) {
+                    write_error = Some(err);
                     break;
                 }
                 sent += n as u64;
@@ -667,10 +675,10 @@ contentFeatures.dlna.org: DLNA.ORG_PN=WAV;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_
             Err(_) => break,
         }
     }
-    logging::push(format!(
-        "Stream {peer}: ended after {sent} bytes{}",
-        if write_failed { " (write failed)" } else { "" }
-    ));
+    logging::push(match write_error {
+        Some(err) => format!("Stream {peer}: ended after {sent} bytes (write failed: {err})"),
+        None => format!("Stream {peer}: ended after {sent} bytes"),
+    });
 }
 
 fn write_response(connection: &TcpStream, text: &str) -> std::io::Result<()> {
@@ -1104,6 +1112,42 @@ mod http_tests {
             "{head}"
         );
         assert!(!head.ends_with("hello world"), "{head}");
+    }
+
+    #[test]
+    fn live_stream_survives_a_full_send_buffer() {
+        let mut server = MediaServer::start().unwrap();
+        let stream = server.stream();
+        let generation = stream.begin();
+
+        let mut client = TcpStream::connect(("127.0.0.1", server.stream_port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .write_all(b"GET /stream.wav HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let frames: Vec<u8> = (0..10_000i32)
+            .flat_map(|i| {
+                let sample = (i as i16).to_le_bytes();
+                [sample[0], sample[1], sample[0], sample[1]]
+            })
+            .collect();
+        stream.push(generation, &frames);
+        let mut body = vec![0u8; 44 + 30_000];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(&body[..4], b"RIFF");
+        stream.end(generation);
+        server.shutdown();
     }
 
     #[test]
