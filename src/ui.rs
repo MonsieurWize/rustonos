@@ -1437,16 +1437,6 @@ fn now_hero(
     let meta = col()
         .gap(3.0)
         .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(if playing {
-                    eq_bars(4.0, p.accent, p)
-                } else {
-                    el().w(14.0)
-                }),
-        )
-        .child(
             text(showing.title.clone())
                 .font(DISPLAY)
                 .color(p.text)
