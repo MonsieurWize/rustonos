@@ -1042,6 +1042,7 @@ mod tests {
             ext: "mp3".into(),
             cover_id: None,
             remote_url: None,
+            added_at: 0,
         };
         let xml = didl(&track, "http://192.168.1.2:5555/media/7.mp3");
         let raw = text_of(&format!("<x>{}</x>", escape_xml(&xml)), "DIDL-Lite");
@@ -1110,6 +1111,7 @@ mod tests {
             ext: "mp3".into(),
             cover_id: None,
             remote_url: None,
+            added_at: 0,
         }
     }
 

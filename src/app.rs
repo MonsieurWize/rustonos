@@ -14,7 +14,7 @@ use rune::{AppHandle, FileDialogOptions, Image, ImageCache, Latest, Live, Pointe
 use crate::desktop;
 use crate::library;
 use crate::logging;
-use crate::model::{Playback, SettingsTab, Speaker, Tab, Track, TransportKind, hash_str};
+use crate::model::{LibraryTab, Playback, SettingsTab, Speaker, Tab, Track, TransportKind, hash_str};
 use crate::navidrome;
 use crate::network;
 use crate::server::MediaServer;
@@ -206,6 +206,7 @@ pub struct State {
     pub library: Vec<Track>,
     pub library_loading: bool,
     pub library_scan: Latest<Vec<Track>>,
+    pub library_tab: LibraryTab,
     pub query: TextEdit,
     pub visible: Vec<usize>,
     pub visible_keys: Vec<String>,
@@ -310,6 +311,7 @@ impl State {
             library: Vec::new(),
             library_loading: false,
             library_scan: Latest::default(),
+            library_tab: LibraryTab::All,
             query: TextEdit::new(""),
             visible: Vec::new(),
             visible_keys: Vec::new(),
@@ -392,11 +394,20 @@ impl State {
         }) {
             self.track_menu = None;
         }
+        if self.library_tab == LibraryTab::Navidrome && self.nav_config.is_none() {
+            self.library_tab = LibraryTab::All;
+        }
         let query = self.query.text.clone();
+        let tab = self.library_tab;
         self.visible.clear();
         self.visible_keys.clear();
         for (i, track) in self.library.iter().enumerate() {
-            if track.find(&query) {
+            let in_tab = match tab {
+                LibraryTab::All => true,
+                LibraryTab::Local => track.remote_url.is_none(),
+                LibraryTab::Navidrome => track.remote_url.is_some(),
+            };
+            if in_tab && track.find(&query) {
                 self.visible.push(i);
                 self.visible_keys.push(format!("lib-{}", track.id));
             }
@@ -2778,6 +2789,7 @@ impl State {
                 ext: ext.into(),
                 cover_id: None,
                 remote_url: None,
+                added_at: 1_700_000_000 + ((rows.len() - i) as u64) * 86_400,
             })
             .collect();
 
@@ -3013,6 +3025,7 @@ mod tests {
             ext: "flac".into(),
             cover_id: Some("cover-42".into()),
             remote_url: Some("https://navidrome.test/rest/stream?song-42".into()),
+            added_at: 0,
         }
     }
 
@@ -3027,6 +3040,7 @@ mod tests {
             ext: "mp3".into(),
             cover_id: None,
             remote_url: None,
+            added_at: 0,
         }
     }
 

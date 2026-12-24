@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::model::{Track, hash_str};
 
@@ -99,14 +100,28 @@ pub fn tracks_from_paths(paths: Vec<PathBuf>) -> Vec<Track> {
     tracks
 }
 
+/// Sorts tracks by date added, most recent first.
 pub fn sort(tracks: &mut [Track]) {
     tracks.sort_by(|a, b| {
-        a.artist
-            .to_lowercase()
-            .cmp(&b.artist.to_lowercase())
+        b.added_at
+            .cmp(&a.added_at)
+            .then(a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
             .then(a.album.to_lowercase().cmp(&b.album.to_lowercase()))
             .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
+}
+
+fn file_added_at(path: &Path) -> u64 {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return 0;
+    };
+    metadata
+        .created()
+        .or_else(|_| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn track_from_path(path: &Path) -> Track {
@@ -154,6 +169,7 @@ pub fn track_from_path(path: &Path) -> Track {
         ext,
         cover_id: None,
         remote_url: None,
+        added_at: file_added_at(path),
     }
 }
 
@@ -182,6 +198,36 @@ fn read_tags(path: &Path) -> Option<Tags> {
         album: clean(tag.and_then(|t| t.album())),
         secs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: u64, added_at: u64) -> Track {
+        Track {
+            id,
+            path: format!("{id}.mp3").into(),
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            secs: 1,
+            ext: "mp3".into(),
+            cover_id: None,
+            remote_url: None,
+            added_at,
+        }
+    }
+
+    #[test]
+    fn sort_orders_most_recently_added_first() {
+        let mut tracks = vec![track(1, 100), track(2, 300), track(3, 200)];
+        sort(&mut tracks);
+        assert_eq!(
+            tracks.iter().map(|track| track.id).collect::<Vec<_>>(),
+            [2, 3, 1]
+        );
+    }
 }
 
 /// MIME type the media server and Sonos should use for a file.

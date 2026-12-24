@@ -221,6 +221,68 @@ struct Song {
     secs: u32,
     ext: String,
     cover_id: Option<String>,
+    added_at: u64,
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_offset(value: &str) -> Option<i64> {
+    let (hours, minutes) = value.split_once(':')?;
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
+        return None;
+    }
+    Some(hours * 3600 + minutes * 60)
+}
+
+/// Parses the Subsonic ISO-8601 `created` timestamp into Unix seconds.
+fn parse_timestamp(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let (date, rest) = raw
+        .split_once('T')
+        .or_else(|| raw.split_once(' '))
+        .unwrap_or((raw, ""));
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut time = rest;
+    let mut offset = 0i64;
+    if let Some(idx) = time.find(['Z', 'z']) {
+        time = &time[..idx];
+    } else if let Some(idx) = time.find('+') {
+        offset = parse_offset(time[idx + 1..].trim())?;
+        time = &time[..idx];
+    } else if let Some(idx) = time[1..].find('-').map(|idx| idx + 1) {
+        offset = -parse_offset(time[idx + 1..].trim())?;
+        time = &time[..idx];
+    }
+    let clock = time.split('.').next().unwrap_or(time);
+    let mut clock_parts = clock.split(':');
+    let hours: i64 = clock_parts.next().unwrap_or("0").parse().ok()?;
+    let minutes: i64 = clock_parts.next().unwrap_or("0").parse().ok()?;
+    let seconds: i64 = clock_parts.next().unwrap_or("0").parse().ok()?;
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) || !(0..=60).contains(&seconds) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let total = days
+        .checked_mul(86_400)?
+        .checked_add(hours * 3600 + minutes * 60 + seconds)?
+        .checked_sub(offset)?;
+    u64::try_from(total).ok()
 }
 
 fn attr_or(node: roxmltree::Node<'_, '_>, name: &str, fallback: &str) -> String {
@@ -278,6 +340,10 @@ fn song_from_node(node: roxmltree::Node<'_, '_>, cover_fallback: Option<&str>) -
         .filter(|value| !value.is_empty())
         .or(cover_fallback)
         .map(str::to_string);
+    let added_at = node
+        .attribute("created")
+        .and_then(parse_timestamp)
+        .unwrap_or(0);
     Some(Song {
         id: id.to_string(),
         title,
@@ -286,6 +352,7 @@ fn song_from_node(node: roxmltree::Node<'_, '_>, cover_fallback: Option<&str>) -
         secs,
         ext,
         cover_id,
+        added_at,
     })
 }
 
@@ -311,6 +378,7 @@ fn to_track(config: &Config, song: Song) -> Track {
         ext: song.ext,
         cover_id: song.cover_id,
         remote_url: Some(config.stream_url(&song.id)),
+        added_at: song.added_at,
     }
 }
 
@@ -487,7 +555,8 @@ mod tests {
     <subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1">
       <searchResult3>
         <song id="song-1" title="Blue &amp; Green" album="LP" artist="A &lt;B&gt;" duration="181"
-              suffix="flac" coverArt="cover-9" contentType="audio/flac" path="A/LP/01.flac"/>
+              suffix="flac" coverArt="cover-9" contentType="audio/flac" path="A/LP/01.flac"
+              created="2024-01-15T10:30:00.000Z"/>
         <song id="song-2" title="No Suffix" duration="42" contentType="audio/mpeg" path="x/y.mp3"/>
         <song id="song-3" title="Odd Ext" duration="10" suffix=".ogg"/>
       </searchResult3>
@@ -541,6 +610,7 @@ mod tests {
         assert_eq!(tracks[0].secs, 181);
         assert_eq!(tracks[0].ext, "flac");
         assert_eq!(tracks[0].cover_id.as_deref(), Some("cover-9"));
+        assert_eq!(tracks[0].added_at, 1_705_314_600);
         assert!(tracks[0]
             .remote_url
             .as_deref()
@@ -549,6 +619,26 @@ mod tests {
         assert_eq!(tracks[1].ext, "mp3");
         assert!(tracks[1].cover_id.is_none());
         assert_eq!(tracks[2].ext, "ogg");
+    }
+
+    #[test]
+    fn created_timestamps_parse_iso8601_with_offsets_and_fraction() {
+        assert_eq!(parse_timestamp("2024-01-15T10:30:00Z"), Some(1_705_314_600));
+        assert_eq!(
+            parse_timestamp("2024-01-15T10:30:00.000Z"),
+            Some(1_705_314_600)
+        );
+        assert_eq!(
+            parse_timestamp("2024-01-15T11:30:00+01:00"),
+            Some(1_705_314_600)
+        );
+        assert_eq!(
+            parse_timestamp("2024-01-15T05:30:00-05:00"),
+            Some(1_705_314_600)
+        );
+        assert_eq!(parse_timestamp("2024-01-15T10:30:00"), Some(1_705_314_600));
+        assert_eq!(parse_timestamp(""), None);
+        assert_eq!(parse_timestamp("not-a-date"), None);
     }
 
     #[test]

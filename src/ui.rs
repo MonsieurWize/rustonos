@@ -12,7 +12,7 @@ use rune_kit::{Kit, MenuItem, PaletteSeed, ScrollBar, ScrollBarStyle, context_me
 
 use crate::app::{self, Showing, State};
 use crate::logging;
-use crate::model::{SettingsTab, Tab, Track, TransportKind, clock, hash_str};
+use crate::model::{LibraryTab, SettingsTab, Tab, Track, TransportKind, clock, hash_str};
 use crate::theme::{self, Palette, ResolvedTheme, ThemeChoice};
 
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
@@ -2498,31 +2498,43 @@ fn volume_row(s: &State, p: &Palette) -> El {
 fn library(s: &State, p: &Palette) -> El {
     let total = s.library.len();
     let shown = s.visible.len();
-    let remote = s
+    let local = s
         .library
         .iter()
-        .filter(|track| track.remote_url.is_some())
+        .filter(|track| track.remote_url.is_none())
         .count();
+    let remote = total - local;
+    let scoped_total = match s.library_tab {
+        LibraryTab::All => total,
+        LibraryTab::Local => local,
+        LibraryTab::Navidrome => remote,
+    };
     let summary = if s.library_loading && total == 0 {
         "Scanning your Music folder…".to_string()
     } else if s.nav_loading && total == 0 {
         "Loading Navidrome library…".to_string()
     } else if total == 0 {
         "Nothing here yet".to_string()
-    } else if shown == total {
-        let source = if remote == 0 {
-            "Music folder"
-        } else if remote == total {
-            "Navidrome"
-        } else {
-            "Music folder + Navidrome"
+    } else if scoped_total == 0 {
+        match s.library_tab {
+            LibraryTab::Local => "No local tracks".to_string(),
+            LibraryTab::Navidrome => "No Navidrome tracks".to_string(),
+            LibraryTab::All => "Nothing here yet".to_string(),
+        }
+    } else if shown == scoped_total {
+        let source = match s.library_tab {
+            LibraryTab::Local => "Music folder",
+            LibraryTab::Navidrome => "Navidrome",
+            LibraryTab::All if remote == 0 => "Music folder",
+            LibraryTab::All if local == 0 => "Navidrome",
+            LibraryTab::All => "Music folder + Navidrome",
         };
         format!(
-            "{total} {} · {source}",
-            if total == 1 { "track" } else { "tracks" }
+            "{scoped_total} {} · {source}",
+            if scoped_total == 1 { "track" } else { "tracks" }
         )
     } else {
-        format!("{shown} of {total} tracks")
+        format!("{shown} of {scoped_total} tracks")
     };
 
     let search = text_input(&s.query, BODY)
@@ -2595,7 +2607,15 @@ fn library(s: &State, p: &Palette) -> El {
         .pb(16.0)
         .gap(12.0)
         .child(toolbar_row)
-        .child(search);
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(library_tabs(s, p))
+                .child(el().grow(1.0))
+                .child(search),
+        );
 
     let body = if total == 0 && (s.library_loading || s.nav_loading) {
         empty_screen(
@@ -2631,6 +2651,49 @@ fn library(s: &State, p: &Palette) -> El {
             "Add audio files from anywhere on this PC, drop them straight onto this window, or load your Navidrome library.",
             actions,
         )
+    } else if s.library_tab == LibraryTab::Navidrome && s.nav_loading && remote == 0 {
+        empty_screen(
+            p,
+            Icon::Search,
+            "Loading Navidrome",
+            "Fetching songs and album covers from your Navidrome server.",
+            vec![],
+        )
+    } else if s.library_tab == LibraryTab::Local && s.library_loading && local == 0 {
+        empty_screen(
+            p,
+            Icon::Search,
+            "Scanning your music",
+            "Looking through your Music folder for MP3, FLAC, M4A, WAV and other audio files.",
+            vec![],
+        )
+    } else if scoped_total == 0 {
+        match s.library_tab {
+            LibraryTab::Local => empty_screen(
+                p,
+                Icon::Music,
+                "No local tracks",
+                "Add audio files from this PC, or drop them straight onto this window.",
+                vec![
+                    primary_button("library-add-local", "Add music", Some(Icon::Plus), p)
+                        .on_press(app::add_music_dialog),
+                ],
+            ),
+            LibraryTab::Navidrome => empty_screen(
+                p,
+                Icon::Music,
+                "No Navidrome tracks",
+                "Sync your Navidrome library from Settings → Navidrome server.",
+                vec![],
+            ),
+            LibraryTab::All => empty_screen(
+                p,
+                Icon::Music,
+                "Your library is empty",
+                "Add audio files from anywhere on this PC, drop them straight onto this window, or load your Navidrome library.",
+                vec![],
+            ),
+        }
     } else if shown == 0 {
         empty_screen(
             p,
@@ -2701,6 +2764,60 @@ fn library(s: &State, p: &Palette) -> El {
         .min_h(0.0)
         .child(toolbar)
         .child(body)
+}
+
+fn library_tabs(s: &State, p: &Palette) -> El {
+    let mut entries = vec![
+        (LibraryTab::All, "All", "library-tab-all"),
+        (LibraryTab::Local, "Local", "library-tab-local"),
+    ];
+    if s.nav_config.is_some() {
+        entries.push((LibraryTab::Navidrome, "Navidrome", "library-tab-navidrome"));
+    }
+    let mut bar = row()
+        .key("library-tabs")
+        .role("tablist")
+        .label("Library sources")
+        .gap(2.0)
+        .padding(3.0)
+        .radius(11.0)
+        .fill(p.bg)
+        .border(1.0, p.hairline);
+    for (tab, label, key) in entries {
+        let active = s.library_tab == tab;
+        bar = bar.child(
+            el().key(key)
+                .role("tab")
+                .label(label)
+                .a11y_selected(active)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(31.0)
+                .px(14.0)
+                .center()
+                .radius(8.0)
+                .fill(if active {
+                    p.surface_2
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if active { p.surface_2 } else { p.hover })
+                .press_fill(p.press)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if s.library_tab != tab {
+                        s.library_tab = tab;
+                        s.rebuild_visible();
+                        tx.instant();
+                    }
+                })
+                .child(
+                    text(label)
+                        .font(TAB)
+                        .color(if active { p.text } else { p.muted }),
+                ),
+        );
+    }
+    bar
 }
 
 fn list_head(labels: &[&str; 6], p: &Palette) -> El {

@@ -30,6 +30,9 @@ pub struct Track {
     pub cover_id: Option<String>,
     /// Navidrome stream URL proxied by the local media server; `None` for local files.
     pub remote_url: Option<String>,
+    /// Unix timestamp in seconds when this track was added (file creation/modification for local
+    /// files, Navidrome `created` for remote tracks).
+    pub added_at: u64,
 }
 
 impl Track {
@@ -90,6 +93,14 @@ pub enum Tab {
     NowPlaying,
     Library,
     Logs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibraryTab {
+    #[default]
+    All,
+    Local,
+    Navidrome,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

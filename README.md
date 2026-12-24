@@ -69,7 +69,9 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
    choice is saved in `prefs.json`.
 2. Open **Library**. Rustonos scans your Music folder at launch. Press **Add music** to pick audio
    files, or drag files and folders onto the window from Explorer. MP3, FLAC, M4A/AAC, WAV, AIFF,
-   OGG/Opus and WMA are included.
+   OGG/Opus and WMA are included. The **All**, **Local** and **Navidrome** tabs (the last appears
+   once a server is configured) filter the library; each list is sorted by date added, most recent
+   first.
 3. **Click a track** to start a real one-track Sonos queue with that track, without queuing the
    visible library. **Right-click a track** for **Add to queue**, **Play next**, and **Add to
    playlist** (the playlist action is a placeholder for now). Add to queue appends to the current
@@ -86,7 +88,7 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
    from the Library and the server is managed from that Settings tab.
    Rustonos reads all songs and album art and adds them to the library next to local tracks;
    **Sync** refreshes them, and **Lire aléatoire** asks Navidrome for random songs even if you did
-   not sync the whole library.
+   not sync the whole library. The **Navidrome** filter uses the server's song `created` date added.
 5. **Now playing** shows the current track on a spinning CD (artwork or artwork derived from the
    track) with a grain-gradient overlay, the seek bar, transport buttons and volume. While playing,
    the Play button pulses with an **ON LIVE** badge. The real Sonos queue Rustonos started, including

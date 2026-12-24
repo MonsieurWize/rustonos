@@ -810,6 +810,7 @@ mod http_tests {
             ext: "mp3".into(),
             cover_id: None,
             remote_url: None,
+            added_at: 0,
         };
         assert_eq!(
             server.url_for(&track),
@@ -837,6 +838,7 @@ mod http_tests {
             ext: "mp3".into(),
             cover_id: None,
             remote_url: None,
+            added_at: 0,
         };
         server.register(std::slice::from_ref(&track));
 
@@ -937,6 +939,7 @@ mod http_tests {
             remote_url: Some(format!(
                 "http://127.0.0.1:{origin_port}/stream?id=5252"
             )),
+            added_at: 0,
         };
         server.register(std::slice::from_ref(&track));
 
@@ -984,6 +987,7 @@ mod http_tests {
             remote_url: Some(format!(
                 "http://127.0.0.1:{origin_port}/stream?id=5353"
             )),
+            added_at: 0,
         };
         server.register(std::slice::from_ref(&track));
 
@@ -1034,6 +1038,7 @@ mod http_tests {
             remote_url: Some(format!(
                 "http://127.0.0.1:{origin_port}/stream?id=5454"
             )),
+            added_at: 0,
         };
         server.register(std::slice::from_ref(&track));
 
@@ -1095,6 +1100,7 @@ mod http_tests {
             remote_url: Some(format!(
                 "http://127.0.0.1:{origin_port}/stream?id=5455"
             )),
+            added_at: 0,
         };
         server.register(std::slice::from_ref(&track));
 
