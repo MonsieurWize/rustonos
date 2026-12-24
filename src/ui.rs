@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use rune::{
     Align, ChromeInsets, Color, Cursor, Cx, El, ElementShader, GridTrack, GrowthSpec, Key, LineCap,
-    LoopSpec, ScrollPos, ScrollSpec, Shape, SurfaceFit, TextStyle, Tx, col, el, oklch, oklcha, row,
-    text, text_input,
+    LoopSpec, ScrollPos, ScrollSpec, Shape, SurfaceFit, TextStyle, Tx, col, el, oklch, row, text,
+    text_input,
 };
 
 use rune_kit::{Kit, MenuItem, PaletteSeed, ScrollBar, ScrollBarStyle, context_menu};
@@ -13,6 +13,7 @@ use rune_kit::{Kit, MenuItem, PaletteSeed, ScrollBar, ScrollBarStyle, context_me
 use crate::app::{self, Showing, State};
 use crate::logging;
 use crate::model::{SettingsTab, Tab, Track, TransportKind, clock, hash_str};
+use crate::theme::{self, Palette, ResolvedTheme, ThemeChoice};
 
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
 pub const TITLEBAR_H: f32 = 34.0;
@@ -46,77 +47,6 @@ const ROW_SUB: TextStyle = TextStyle::new(12.0, 430.0).lh(16.0);
 const TAB: TextStyle = TextStyle::new(12.5, 540.0).lh(16.0);
 const BUTTON: TextStyle = TextStyle::new(12.5, 580.0).tracking(-0.05).lh(16.0);
 const MONO: TextStyle = TextStyle::new(11.0, 500.0).mono().tracking(0.15);
-
-// ---------------------------------------------------------------------------
-// Palette: warm charcoal and paper with one amber signal colour
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-pub struct Palette {
-    pub bg: Color,
-    pub sidebar: Color,
-    pub surface: Color,
-    pub surface_2: Color,
-    pub border: Color,
-    pub hairline: Color,
-    pub text: Color,
-    pub muted: Color,
-    pub faint: Color,
-    pub accent: Color,
-    pub accent_hover: Color,
-    pub accent_soft: Color,
-    pub on_accent: Color,
-    pub hover: Color,
-    pub press: Color,
-    pub danger: Color,
-    pub shadow: Color,
-}
-
-pub fn palette(dark: bool) -> Palette {
-    if dark {
-        let accent = oklch(0.755, 0.155, 62.0);
-        Palette {
-            bg: oklch(0.158, 0.006, 65.0),
-            sidebar: oklch(0.136, 0.006, 65.0),
-            surface: oklch(0.205, 0.007, 65.0),
-            surface_2: oklch(0.25, 0.008, 65.0),
-            border: oklcha(1.0, 0.0, 0.0, 0.075),
-            hairline: oklcha(1.0, 0.0, 0.0, 0.055),
-            text: oklch(0.962, 0.004, 80.0),
-            muted: oklch(0.705, 0.009, 72.0),
-            faint: oklch(0.52, 0.008, 72.0),
-            accent,
-            accent_hover: oklch(0.80, 0.155, 66.0),
-            accent_soft: accent.alpha(0.13),
-            on_accent: oklch(0.17, 0.02, 60.0),
-            hover: oklcha(1.0, 0.0, 0.0, 0.045),
-            press: oklcha(1.0, 0.0, 0.0, 0.085),
-            danger: oklch(0.68, 0.185, 26.0),
-            shadow: oklcha(0.0, 0.0, 0.0, 0.46),
-        }
-    } else {
-        let accent = oklch(0.585, 0.168, 47.0);
-        Palette {
-            bg: oklch(0.966, 0.006, 78.0),
-            sidebar: oklch(0.936, 0.008, 78.0),
-            surface: oklch(1.0, 0.0, 0.0),
-            surface_2: oklch(0.912, 0.006, 78.0),
-            border: oklcha(0.2, 0.012, 65.0, 0.13),
-            hairline: oklcha(0.2, 0.012, 65.0, 0.085),
-            text: oklch(0.215, 0.009, 60.0),
-            muted: oklch(0.49, 0.012, 65.0),
-            faint: oklch(0.63, 0.01, 70.0),
-            accent,
-            accent_hover: oklch(0.545, 0.168, 47.0),
-            accent_soft: accent.alpha(0.10),
-            on_accent: oklch(0.99, 0.0, 0.0),
-            hover: oklcha(0.2, 0.012, 65.0, 0.055),
-            press: oklcha(0.2, 0.012, 65.0, 0.095),
-            danger: oklch(0.54, 0.185, 26.0),
-            shadow: oklcha(0.2, 0.02, 60.0, 0.16),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Icons, drawn as vector shapes in the element's own box
@@ -379,27 +309,13 @@ fn circle_outline(cx: f32, cy: f32, r: f32, n: usize) -> Vec<[f32; 2]> {
 // Root
 // ---------------------------------------------------------------------------
 
-/// `RUSTONOS_THEME=dark|light` overrides the OS appearance.
-fn system_dark(cx: &Cx<State>) -> bool {
-    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    OVERRIDE
-        .get_or_init(|| {
-            match std::env::var("RUSTONOS_THEME")
-                .ok()?
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "dark" => Some(true),
-                "light" => Some(false),
-                _ => None,
-            }
-        })
-        .unwrap_or_else(|| cx.system_dark())
-}
-
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = system_dark(cx);
-    let p = palette(dark);
+    let system_dark = cx.system_dark();
+    let forced = theme::env_override();
+    let resolved = theme::resolve(s.theme, system_dark, forced);
+    let system = theme::resolve(ThemeChoice::System, system_dark, None);
+    let p = resolved.palette;
+    let selected = forced.unwrap_or(s.theme);
     cx.caption_color(p.text);
     cx.titlebar_height(TITLEBAR_H);
     let insets = cx.chrome_insets();
@@ -420,11 +336,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(drop_overlay(&p));
     }
     if s.settings_open {
-        root = root.child(settings_dialog(s, &p, dark));
+        root = root.child(settings_dialog(s, &p, &system, selected));
     }
     let mut overlays = Vec::new();
     if s.track_menu.is_some() {
-        track_context_menu(s, &p, dark, &mut overlays);
+        track_context_menu(s, &resolved, &mut overlays);
     }
     rune_kit::root(root, overlays)
 }
@@ -455,10 +371,11 @@ fn menu_kit(p: &Palette, dark: bool) -> Kit {
     kit
 }
 
-fn track_context_menu(s: &State, p: &Palette, dark: bool, overlays: &mut Vec<El>) {
+fn track_context_menu(s: &State, theme: &ResolvedTheme, overlays: &mut Vec<El>) {
     let Some(menu) = &s.track_menu else {
         return;
     };
+    let p = &theme.palette;
     let Some(track) = s.library.iter().find(|track| track.id == menu.track_id) else {
         return;
     };
@@ -467,7 +384,7 @@ fn track_context_menu(s: &State, p: &Palette, dark: bool, overlays: &mut Vec<El>
     let next_error = app::queue_action_status(s, &context, app::QueueAction::Next).err();
     let add_context = context.clone();
     let next_context = context;
-    let kit = menu_kit(p, dark);
+    let kit = menu_kit(p, theme.dark);
     let item = |key: &'static str, label: &'static str, icon_kind: Icon, error: Option<String>| {
         let mut item = MenuItem::new(label)
             .key(key)
@@ -760,7 +677,12 @@ fn desktop_toggle(s: &State, p: &Palette) -> El {
         )
 }
 
-fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
+fn settings_dialog(
+    s: &State,
+    p: &Palette,
+    system: &ResolvedTheme,
+    selected_theme: ThemeChoice,
+) -> El {
     let header = row()
         .w_full()
         .gap(12.0)
@@ -798,12 +720,12 @@ fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
     let tabs = settings_tabs(s, p);
     let content = match s.settings_tab {
         SettingsTab::Network => network_settings(s, p),
-        SettingsTab::Theme => theme_settings(p),
+        SettingsTab::Theme => theme_settings(p, system, selected_theme),
         SettingsTab::About => about_settings(s, p),
     };
     let footer_note = match s.settings_tab {
         SettingsTab::Network => "The choice is saved automatically.",
-        SettingsTab::Theme => "",
+        SettingsTab::Theme => "Applied immediately and saved automatically.",
         SettingsTab::About => "",
     };
     let footer = row()
@@ -846,7 +768,7 @@ fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
         .h_full()
         .center()
         .backdrop_blur(14.0)
-        .fill(p.bg.alpha(if dark { 0.58 } else { 0.42 }))
+        .fill(p.scrim)
         .child(panel)
 }
 
@@ -900,16 +822,141 @@ fn settings_tabs(s: &State, p: &Palette) -> El {
     bar
 }
 
-fn theme_settings(p: &Palette) -> El {
+fn theme_settings(p: &Palette, system: &ResolvedTheme, selected: ThemeChoice) -> El {
+    let mut grid = col()
+        .key("theme-choices")
+        .role("radiogroup")
+        .label("Theme")
+        .w_full()
+        .gap(8.0);
+
+    for pair in ThemeChoice::ALL.chunks(2) {
+        let mut line = row().w_full().gap(8.0);
+        for &choice in pair {
+            let preview = if choice == ThemeChoice::System {
+                *system
+            } else {
+                theme::resolve(choice, system.dark, None)
+            };
+            let description = if choice == ThemeChoice::System {
+                format!("Windows · now {}", system.label())
+            } else {
+                choice.description().to_string()
+            };
+            line = line.child(theme_card(
+                choice,
+                &preview.palette,
+                &description,
+                selected == choice,
+                p,
+            ));
+        }
+        grid = grid.child(line);
+    }
+
     col()
         .w_full()
-        .min_h(220.0)
-        .center()
-        .items_center()
+        .gap(10.0)
         .child(
-            text("No theme settings yet.")
+            text("Choose a theme for the whole app. Fixed themes keep their look when Windows changes.")
                 .font(SMALL)
-                .color(p.faint),
+                .color(p.muted)
+                .wrap(),
+        )
+        .child(grid)
+}
+
+fn theme_card(
+    choice: ThemeChoice,
+    preview: &Palette,
+    description: &str,
+    selected: bool,
+    p: &Palette,
+) -> El {
+    let swatch = row()
+        .w(46.0)
+        .h(42.0)
+        .radius(7.0)
+        .clip_rounded(7.0)
+        .fill(preview.bg)
+        .border(1.0, p.hairline)
+        .child(el().w(11.0).h_full().fill(preview.sidebar))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .px(5.0)
+                .py(6.0)
+                .gap(3.0)
+                .child(el().w(13.0).h(4.0).radius(2.0).fill(preview.accent))
+                .child(el().w(20.0).h(4.0).radius(2.0).fill(preview.text))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(3.0)
+                        .items_center()
+                        .child(el().w(10.0).h(4.0).radius(2.0).fill(preview.muted))
+                        .child(el().w(11.0).h(4.0).radius(2.0).fill(preview.surface)),
+                ),
+        );
+
+    row()
+        .key(format!("theme-{}", choice.key()))
+        .role("radio")
+        .label(format!("{} theme. {}", choice.label(), description))
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(58.0)
+        .padding(7.0)
+        .gap(8.0)
+        .items_center()
+        .radius(10.0)
+        .fill(if selected {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                p.accent.alpha(0.65)
+            } else {
+                p.hairline
+            },
+        )
+        .hover_fill(if selected { p.accent_soft } else { p.hover })
+        .press_fill(p.press)
+        .on_press(move |s: &mut State, tx: &mut Tx| app::select_theme(s, tx, choice))
+        .child(swatch)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(choice.label()).font(H3).color(p.text).truncate())
+                .child(text(description).font(TINY).color(p.muted).truncate()),
+        )
+        .child(
+            el().size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .fill(if selected {
+                    p.accent
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, if selected { p.accent } else { p.border })
+                .child(if selected {
+                    icon(Icon::Check, 10.0, p.on_accent)
+                } else {
+                    el()
+                }),
         )
 }
 
@@ -1248,7 +1295,7 @@ fn logo(s: &State, p: &Palette) -> El {
     row()
         .size(LOGO_SIZE, LOGO_SIZE)
         .radius(8.0)
-        .gradient(p.accent, oklch(0.62, 0.17, 38.0))
+        .gradient(p.accent, p.accent_end)
         .center()
         .items_center()
         .gap(2.0)

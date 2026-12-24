@@ -19,6 +19,7 @@ use crate::navidrome;
 use crate::network;
 use crate::server::MediaServer;
 use crate::sonos;
+use crate::theme::ThemeChoice;
 
 /// Tracks blocking Sonos commands independently of Rune's UI updates. The quit cleanup can wait
 /// for this count without needing to join threads owned by Rune's shared task pool.
@@ -264,6 +265,7 @@ pub struct State {
 
     // View.
     pub tab: Tab,
+    pub theme: ThemeChoice,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub track_menu: Option<TrackContextMenu>,
@@ -350,6 +352,7 @@ impl State {
             close_requested: Arc::new(AtomicBool::new(false)),
             commands: Arc::new(CommandTracker::default()),
             tab: Tab::NowPlaying,
+            theme: ThemeChoice::System,
             settings_open: false,
             settings_tab: SettingsTab::Network,
             track_menu: None,
@@ -1205,6 +1208,18 @@ pub fn open_settings(s: &mut State, tx: &mut Tx) {
 /// Closes the Settings dialog.
 pub fn close_settings(s: &mut State, tx: &mut Tx) {
     s.settings_open = false;
+    tx.instant();
+}
+
+/// Applies a theme immediately and remembers it for the next launch.
+pub fn select_theme(s: &mut State, tx: &mut Tx, choice: ThemeChoice) {
+    if s.theme == choice {
+        return;
+    }
+    s.theme = choice;
+    if !s.demo {
+        save_theme_pref(s);
+    }
     tx.instant();
 }
 
@@ -2337,6 +2352,7 @@ pub fn nudge_volume(s: &mut State, delta: f32) {
 // ---------------------------------------------------------------------------
 
 const PREFS_APP: &str = "dev.rustonos.app";
+const THEME_KEY: &str = "theme";
 
 fn prefs() -> rune::prefs::Prefs {
     rune::prefs::Prefs::open(PREFS_APP)
@@ -2390,9 +2406,29 @@ fn remember_last_track(s: &mut State, track_id: u64) {
     s.restore.needs_rebind = false;
 }
 
+fn read_theme_pref(prefs: &rune::prefs::Prefs) -> ThemeChoice {
+    let Some(value) = prefs.get::<String>(THEME_KEY) else {
+        return ThemeChoice::System;
+    };
+    ThemeChoice::from_key(&value).unwrap_or_else(|| {
+        logging::push(format!(
+            "Unknown theme preference {value:?}; using System."
+        ));
+        ThemeChoice::System
+    })
+}
+
+fn write_theme_pref(
+    prefs: &mut rune::prefs::Prefs,
+    choice: ThemeChoice,
+) -> Result<(), rune::prefs::PrefsError> {
+    prefs.set(THEME_KEY, choice.key())
+}
+
 fn load_prefs(s: &mut State) {
     let prefs = prefs();
     s.restore.last = read_last_track(&prefs);
+    s.theme = read_theme_pref(&prefs);
     if let Some(value) = prefs.get::<String>("navidrome_url") {
         s.nav_url.text = value;
     }
@@ -2405,6 +2441,13 @@ fn load_prefs(s: &mut State) {
     s.network_interface = prefs
         .get::<String>("network_interface")
         .filter(|name| !name.is_empty());
+}
+
+fn save_theme_pref(s: &State) {
+    let mut prefs = prefs();
+    if let Err(err) = write_theme_pref(&mut prefs, s.theme) {
+        logging::push(format!("Could not save theme preference: {err}"));
+    }
 }
 
 fn save_navidrome_prefs(s: &State) {
@@ -3397,6 +3440,20 @@ mod tests {
         prefs.set(LAST_SPEAKER_KEY, "uuid:RINCON_TEST").unwrap();
         prefs.set(LAST_TRACK_KEY, "not-a-number").unwrap();
         assert_eq!(read_last_track(&prefs), None);
+    }
+
+    #[test]
+    fn theme_preference_round_trips_and_unknown_values_fall_back_to_system() {
+        let mut prefs = rune::prefs::Prefs::memory();
+        assert_eq!(read_theme_pref(&prefs), ThemeChoice::System);
+
+        for choice in ThemeChoice::ALL {
+            write_theme_pref(&mut prefs, choice).unwrap();
+            assert_eq!(read_theme_pref(&prefs), choice);
+        }
+
+        prefs.set(THEME_KEY, "not-a-theme").unwrap();
+        assert_eq!(read_theme_pref(&prefs), ThemeChoice::System);
     }
 
     #[test]

@@ -12,7 +12,8 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
   If the PC has several network cards (Hyper-V/WSL/VPN virtual adapters, for example), open
   **Settings** at the bottom of the sidebar, pick the **Network** tab and choose the Ethernet or
   Wi-Fi card on the Sonos network: discovery and the embedded media server then use that card's
-  IPv4 address. Settings also has **Theme** (empty for now) and **About** (version and app info).
+  IPv4 address. Settings also has **Theme** (eight built-in themes) and **About** (version and app
+  info).
 - **Builds a library** from your Music folder, from files and folders you add or drop on the
   window, and optionally from a **Navidrome (Subsonic) server**. Press **Navidrome** in the
   Library to enter the server URL, username and password: the whole catalogue is loaded with its
@@ -29,8 +30,9 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
   sidebar and Rustonos captures the default Windows audio output and streams it live to the
   selected speaker, without going through the library.
 - **Fits the desktop**: frameless window with integrated minimize, maximize and close controls
-  (plus dragging, Aero Snap and Windows 11 Snap Layouts), dark and light themes that follow
-  Windows, keyboard navigation, focus states, empty states, and a full-window drop target.
+  (plus dragging, Aero Snap and Windows 11 Snap Layouts), eight built-in themes that follow
+  Windows in System mode or stay fixed, keyboard navigation, focus states, empty states, and a
+  full-window drop target.
 - **Built-in logs**: a **Logs** tab shows selectable, copyable lines for recent discovery,
   playback, PC audio capture and stream activity, also written to
   `%LOCALAPPDATA%\Rustonos\rustonos.log` for diagnostics.
@@ -106,7 +108,20 @@ Shortcuts:
 | `Left` / `Right` on the seek bar | Seek back / forward 5 seconds |
 | `Left` / `Right` on the volume slider | Volume down / up 5% |
 
-Set `RUSTONOS_THEME=dark` or `RUSTONOS_THEME=light` to override the Windows theme.
+### Themes
+
+Open **Settings → Theme** to pick **System**, **Light**, **Dark**, **Midnight**, **Forest**,
+**Sepia**, **Nord** or **High contrast**. The choice applies to the whole window immediately and is
+saved in `prefs.json`. **System** follows Windows and switches between Light and Dark; every other
+theme keeps its own palette when Windows changes.
+
+For snapshots or development, `RUSTONOS_THEME` forces a theme by key: `system`, `light`, `dark`,
+`midnight`, `forest`, `sepia`, `nord` or `high-contrast`. For example, in PowerShell:
+
+```powershell
+$env:RUSTONOS_THEME = 'midnight'
+cargo run -- --snap settings-theme-midnight.png --scene settings-theme --size 1180x760
+```
 
 > Keep Rustonos open while music plays. Sonos streams the files directly from your PC through
 > Rustonos's local HTTP server. On exit, Rustonos waits briefly for in-flight commands, asks the
@@ -179,7 +194,13 @@ cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `library-menu`, `navidrome`, `empty`,
 `library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`,
 `settings-theme`, `settings-about`.
-They use fixture data and do not touch the network.
+They use fixture data and do not touch the network. To inspect another palette, set
+`RUSTONOS_THEME` to a theme key from [Themes](#themes); for example in PowerShell:
+
+```powershell
+$env:RUSTONOS_THEME = 'forest'
+cargo run -- --snap library.png --scene library --size 1180x760
+```
 
 Source layout:
 
@@ -194,11 +215,12 @@ Source layout:
 | `src/network.rs` | Network-card enumeration, automatic/manual selection and preference wiring |
 | `src/desktop.rs` | Windows WASAPI loopback capture, live WAV buffer and stream reader |
 | `src/logging.rs` | In-app log ring buffer and persistent log file |
+| `src/theme.rs` | Built-in themes, semantic palette tokens and theme resolution |
 | `src/sonos.rs` | SSDP discovery, description parsing, SOAP calls, DIDL |
 | `src/app.rs` | State, background jobs, commands, 1 Hz polling |
-| `src/ui.rs` | Theme, icons and every screen |
+| `src/ui.rs` | Icons, text styles and every screen |
 
-The UI was rendered and inspected on Linux through Rune's headless snapshots (dark and light), and
+The UI was rendered and inspected through Rune's headless snapshots across the built-in themes, and
 interactions were replayed with Rune's headless input scripts. The Sonos SOAP/SSDP code follows the
 UPnP AVTransport and RenderingControl specifications and localhost tests prove request sequences,
 but it has not been exercised against a physical speaker in this environment; hardware buffering

@@ -16,6 +16,7 @@ mod navidrome;
 mod network;
 mod server;
 mod sonos;
+mod theme;
 mod ui;
 
 use std::time::Duration;

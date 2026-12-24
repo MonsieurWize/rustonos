@@ -35,8 +35,16 @@ web stack.
   depth 8, skips dotfiles and symlinks.
 - `src/model.rs` — `Track.id` is an FNV-1a hash of the path, stable across builds and embedded in
   media URLs. Do not replace it with sequential ids.
-- `src/ui.rs` — entire view, palette, icons, and text styles. `RUSTONOS_THEME=dark|light` overrides
-  the OS theme.
+- Theme choice is stored in `State.theme` under the `theme` pref key. `System` follows Windows;
+  fixed themes ignore OS changes. Adding a theme touches `theme.rs` (variant, key, label,
+  description, `ALL`, resolution/palette, contrast test) and the picker picks it up automatically.
+- `src/theme.rs` — `ThemeChoice` (stable keys, labels, `System` resolution), `ResolvedTheme` and
+  semantic `Palette` tokens for the eight built-in themes. A theme's `dark` flag drives menu
+  chrome and polarity-sensitive controls.
+- `src/ui.rs` — entire view, icons, and text styles. `ui::view` resolves the saved theme once per
+  frame and passes its palette everywhere; fixed themes must never read `cx.system_dark()`.
+  `RUSTONOS_THEME=<theme-key>` forces a theme for snapshots/development (`dark` and `light` remain
+  aliases).
 
 ## Gotchas
 
