@@ -12,7 +12,7 @@ use rune_kit::{Kit, MenuItem, PaletteSeed, ScrollBar, ScrollBarStyle, context_me
 
 use crate::app::{self, Showing, State};
 use crate::logging;
-use crate::model::{Tab, Track, TransportKind, clock, hash_str};
+use crate::model::{SettingsTab, Tab, Track, TransportKind, clock, hash_str};
 
 /// Height of the custom titlebar band holding the window caption buttons (min / max / close).
 pub const TITLEBAR_H: f32 = 34.0;
@@ -773,7 +773,7 @@ fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
                 .gap(2.0)
                 .child(text("Settings").font(H2).color(p.text))
                 .child(
-                    text("Choose how Rustonos connects to your Sonos speakers.")
+                    text("Network, theme and app information.")
                         .font(META)
                         .color(p.muted)
                         .truncate(),
@@ -795,6 +795,210 @@ fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
                 .child(icon(Icon::Close, 13.0, p.muted)),
         );
 
+    let tabs = settings_tabs(s, p);
+    let content = match s.settings_tab {
+        SettingsTab::Network => network_settings(s, p),
+        SettingsTab::Theme => theme_settings(p),
+        SettingsTab::About => about_settings(s, p),
+    };
+    let footer_note = match s.settings_tab {
+        SettingsTab::Network => "The choice is saved automatically.",
+        SettingsTab::Theme => "",
+        SettingsTab::About => "",
+    };
+    let footer = row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            text(footer_note)
+                .font(TINY)
+                .color(p.faint)
+                .grow(1.0),
+        )
+        .child(
+            primary_button("settings-done", "Done", None, p)
+                .on_press(|s: &mut State, tx: &mut Tx| app::close_settings(s, tx)),
+        );
+
+    let panel = col()
+        .key("settings-dialog")
+        .role("dialog")
+        .label("Settings")
+        .description("Network card, theme and app information.")
+        .modal_tx(true, app::close_settings)
+        .w(540.0)
+        .max_h(560.0)
+        .padding(22.0)
+        .gap(16.0)
+        .radius(18.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .shadow(18.0, 48.0, p.shadow)
+        .child(header)
+        .child(tabs)
+        .child(content)
+        .child(footer);
+
+    el().key("settings-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .backdrop_blur(14.0)
+        .fill(p.bg.alpha(if dark { 0.58 } else { 0.42 }))
+        .child(panel)
+}
+
+fn settings_tabs(s: &State, p: &Palette) -> El {
+    let entries = [
+        (SettingsTab::Network, "Network", "settings-tab-network"),
+        (SettingsTab::Theme, "Theme", "settings-tab-theme"),
+        (SettingsTab::About, "About", "settings-tab-about"),
+    ];
+    let mut bar = row()
+        .key("settings-tabs")
+        .role("tablist")
+        .label("Settings sections")
+        .w_full()
+        .gap(2.0)
+        .padding(3.0)
+        .radius(11.0)
+        .fill(p.bg)
+        .border(1.0, p.hairline);
+    for (tab, label, key) in entries {
+        let active = s.settings_tab == tab;
+        bar = bar.child(
+            el().key(key)
+                .role("tab")
+                .label(label)
+                .a11y_selected(active)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .h(31.0)
+                .center()
+                .radius(8.0)
+                .fill(if active {
+                    p.surface_2
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if active { p.surface_2 } else { p.hover })
+                .press_fill(p.press)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.settings_tab = tab;
+                    tx.instant();
+                })
+                .child(
+                    text(label)
+                        .font(TAB)
+                        .color(if active { p.text } else { p.muted }),
+                ),
+        );
+    }
+    bar
+}
+
+fn theme_settings(p: &Palette) -> El {
+    col()
+        .w_full()
+        .min_h(220.0)
+        .center()
+        .items_center()
+        .child(
+            text("No theme settings yet.")
+                .font(SMALL)
+                .color(p.faint),
+        )
+}
+
+fn about_settings(s: &State, p: &Palette) -> El {
+    let version = env!("CARGO_PKG_VERSION");
+    let app = row()
+        .w_full()
+        .gap(12.0)
+        .padding(14.0)
+        .radius(12.0)
+        .items_center()
+        .fill(p.bg)
+        .border(1.0, p.hairline)
+        .child(logo(s, p))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Rustonos").font(H3).color(p.text))
+                .child(
+                    text(format!("Version {version}"))
+                        .font(META)
+                        .color(p.muted),
+                )
+                .child(
+                    text(env!("CARGO_PKG_DESCRIPTION"))
+                        .font(SMALL)
+                        .color(p.faint)
+                        .wrap(),
+                ),
+        );
+
+    let log_path = logging::file_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "Unavailable".to_string());
+    let rows: [(&str, String); 3] = [
+        ("LICENSE", "MIT".to_string()),
+        ("BUILT WITH", "Rust and Rune".to_string()),
+        ("LOG FILE", log_path),
+    ];
+    let mut details = col()
+        .w_full()
+        .gap(0.0)
+        .radius(12.0)
+        .fill(p.bg)
+        .border(1.0, p.hairline);
+    for (i, (label, value)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            details = details.child(el().h(1.0).w_full().fill(p.hairline));
+        }
+        details = details.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(12.0)
+                .items_center()
+                .child(text(label).font(OVERLINE).color(p.faint).w(82.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            text(value)
+                                .font(if label == "LOG FILE" { TINY } else { SMALL })
+                                .color(p.text)
+                                .truncate(),
+                        ),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(app)
+        .child(details)
+        .child(
+            text("Preferences and logs are stored locally on this PC.")
+                .font(TINY)
+                .color(p.faint)
+                .wrap(),
+        )
+}
+
+fn network_settings(s: &State, p: &Palette) -> El {
     let using = match &s.network.interface {
         Some(iface) => format!(
             "{} · {}{}",
@@ -915,7 +1119,7 @@ fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
         .child(
             col()
                 .w_full()
-                .max_h(246.0)
+                .max_h(196.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -952,48 +1156,11 @@ fn settings_dialog(s: &State, p: &Palette, dark: bool) -> El {
         )
         .child(text(scan_text).font(SMALL).color(p.muted).truncate());
 
-    let footer = row()
+    col()
         .w_full()
         .gap(10.0)
-        .items_center()
-        .child(
-            text("The choice is saved automatically.")
-                .font(TINY)
-                .color(p.faint)
-                .grow(1.0),
-        )
-        .child(
-            primary_button("settings-done", "Done", None, p)
-                .on_press(|s: &mut State, tx: &mut Tx| app::close_settings(s, tx)),
-        );
-
-    let panel = col()
-        .key("settings-dialog")
-        .role("dialog")
-        .label("Settings")
-        .description("Choose the network card Rustonos uses to find and stream to Sonos speakers.")
-        .modal_tx(true, app::close_settings)
-        .w(540.0)
-        .max_h(560.0)
-        .padding(22.0)
-        .gap(16.0)
-        .radius(18.0)
-        .fill(p.surface)
-        .border(1.0, p.border)
-        .shadow(18.0, 48.0, p.shadow)
-        .child(header)
         .child(network)
         .child(status)
-        .child(footer);
-
-    el().key("settings-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .backdrop_blur(14.0)
-        .fill(p.bg.alpha(if dark { 0.58 } else { 0.42 }))
-        .child(panel)
 }
 
 fn network_choice(

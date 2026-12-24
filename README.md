@@ -10,8 +10,9 @@ Native desktop app built with [Rune](https://github.com/anomalyco/rune).
 
 - **Finds Sonos players** on your network automatically (SSDP) and lists each room in the sidebar.
   If the PC has several network cards (Hyper-V/WSL/VPN virtual adapters, for example), open
-  **Settings** at the bottom of the sidebar and pick the Ethernet or Wi-Fi card on the Sonos
-  network: discovery and the embedded media server then use that card's IPv4 address.
+  **Settings** at the bottom of the sidebar, pick the **Network** tab and choose the Ethernet or
+  Wi-Fi card on the Sonos network: discovery and the embedded media server then use that card's
+  IPv4 address. Settings also has **Theme** (empty for now) and **About** (version and app info).
 - **Builds a library** from your Music folder, from files and folders you add or drop on the
   window, and optionally from a **Navidrome (Subsonic) server**. Press **Navidrome** in the
   Library to enter the server URL, username and password: the whole catalogue is loaded with its
@@ -59,10 +60,10 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the
 ## Using Rustonos
 
 1. **Pick a speaker** in the sidebar. If none is listed, check that the PC and Sonos are on the
-   same network and press **Rescan**. On a PC with VM/VPN virtual adapters, open **Settings** at
-   the bottom of the sidebar and select the real Ethernet or Wi-Fi card (for example the one with
-   the `192.168.x.x` LAN address); Rustonos rescans and streams on that card. The choice is saved
-   in `prefs.json`.
+   same network and press **Rescan**. On a PC with VM/VPN virtual adapters, open **Settings →
+   Network** at the bottom of the sidebar and select the real Ethernet or Wi-Fi card (for example
+   the one with the `192.168.x.x` LAN address); Rustonos rescans and streams on that card. The
+   choice is saved in `prefs.json`.
 2. Open **Library**. Rustonos scans your Music folder at launch. Press **Add music** to pick audio
    files, or drag files and folders onto the window from Explorer. MP3, FLAC, M4A/AAC, WAV, AIFF,
    OGG/Opus and WMA are included.
@@ -176,7 +177,8 @@ cargo run -- --snap library.png --scene library --size 1180x760 --theme light
 ```
 
 Scenes: `now`, `paused`, `desktop`, `logs`, `library`, `library-menu`, `navidrome`, `empty`,
-`library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`.
+`library-empty`, `search-empty`, `no-speakers`, `toast`, `importing`, `drop`, `settings`,
+`settings-theme`, `settings-about`.
 They use fixture data and do not touch the network.
 
 Source layout:

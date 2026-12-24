@@ -92,6 +92,14 @@ pub enum Tab {
     Logs,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Network,
+    Theme,
+    About,
+}
+
 /// `H:MM:SS` or `M:SS`.
 pub fn clock(secs: u32) -> String {
     let h = secs / 3600;

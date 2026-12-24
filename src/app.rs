@@ -14,7 +14,7 @@ use rune::{AppHandle, FileDialogOptions, Image, ImageCache, Latest, Live, Pointe
 use crate::desktop;
 use crate::library;
 use crate::logging;
-use crate::model::{Playback, Speaker, Tab, Track, TransportKind, hash_str};
+use crate::model::{Playback, SettingsTab, Speaker, Tab, Track, TransportKind, hash_str};
 use crate::navidrome;
 use crate::network;
 use crate::server::MediaServer;
@@ -265,6 +265,7 @@ pub struct State {
     // View.
     pub tab: Tab,
     pub settings_open: bool,
+    pub settings_tab: SettingsTab,
     pub track_menu: Option<TrackContextMenu>,
     pub logs: Vec<String>,
     log_version: u64,
@@ -350,6 +351,7 @@ impl State {
             commands: Arc::new(CommandTracker::default()),
             tab: Tab::NowPlaying,
             settings_open: false,
+            settings_tab: SettingsTab::Network,
             track_menu: None,
             logs: logging::snapshot(),
             log_version: logging::version(),
@@ -2870,8 +2872,13 @@ impl State {
         if kind == "drop" {
             self.drop_hover = true;
         }
-        if kind == "settings" {
+        if kind == "settings" || kind == "settings-theme" || kind == "settings-about" {
             self.settings_open = true;
+            self.settings_tab = match kind {
+                "settings-theme" => SettingsTab::Theme,
+                "settings-about" => SettingsTab::About,
+                _ => SettingsTab::Network,
+            };
             self.interfaces = vec![
                 network::Interface {
                     name: "vEthernet (Default Switch)".into(),

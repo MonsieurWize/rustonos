@@ -40,6 +40,8 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("importing", |s| s.load_demo("importing")),
     ("drop", |s| s.load_demo("drop")),
     ("settings", |s| s.load_demo("settings")),
+    ("settings-theme", |s| s.load_demo("settings-theme")),
+    ("settings-about", |s| s.load_demo("settings-about")),
 ];
 
 fn main() {
